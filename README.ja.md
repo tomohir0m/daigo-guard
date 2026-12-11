@@ -210,7 +210,17 @@ daigo infer 'allow("tool_call")' policy --input-json - --verdict --json --receip
 - `Write` / `Edit` / `MultiEdit` / `NotebookEdit`: ファイル書き込み、秘密パス、ガード設定ファイルの検出
 - `WebFetch`: 宛先ホストの抽出
 
-解析はあくまでツール引数（コマンド文字列やパス）に対する静的な構文解析です。`python migrate.py` のようにスクリプト内部で行われる処理までは追えないため、ツール呼び出しの境界で見える範囲がルールの対象になります。
+解析はあくまでツール引数（コマンド文字列やパス）に対する静的な構文解析であり、`python migrate.py` のようなスクリプト内部の処理までは追えません。`daigo-guard` は OS サンドボックスやネットワーク隔離を置き換えるものではなく、その上で業務ルール・承認・監査証跡を担う多層防御のポリシー層として併用する設計です。
+
+## 性能
+
+Linux 上で `--sign`（ed25519 署名つき Receipt 書き込み）を有効にして測定した 1 呼び出しあたりのレイテンシ（7 回実行の中央値）:
+
+| ケース | 中央値 |
+| --- | --- |
+| `allow`（`git status`） | 約 25 ms |
+| `deny`（`sealed` の force push） | 約 27 ms |
+| `needs_confirmation`（本番 SQL + `abduce`） | 約 68 ms |
 
 ## テスト
 

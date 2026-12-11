@@ -210,7 +210,17 @@ Changes are treated as production when any target is production, any target's en
 - `Write`, `Edit`, `MultiEdit`, `NotebookEdit`: file writes, secret paths, and guard files.
 - `WebFetch`: destination host.
 
-Note on scope: inspection is purely syntactic on the tool arguments. It cannot see inside opaque scripts such as `python migrate.py`, so rules only cover actions visible at the tool-call boundary.
+Note on scope and defense in depth: inspection is purely syntactic on the tool arguments and cannot see inside opaque scripts such as `python migrate.py`. `daigo-guard` is a policy and audit layer, not a replacement for an OS sandbox or network isolation; run it alongside container/sandbox restrictions when defending against untrusted or adversarial code.
+
+## Performance
+
+Measured end-to-end latency on Linux with `--sign` enabled (including `daigo` invocation, policy evaluation, and signed receipt write; median of 7 runs):
+
+| Case | Median |
+| --- | --- |
+| `allow` (`git status`) | ~25 ms |
+| `deny` (sealed `git push --force`) | ~27 ms |
+| `needs_confirmation` (prod SQL + `abduce`) | ~68 ms |
 
 ## Tests
 
