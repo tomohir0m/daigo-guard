@@ -1,0 +1,90 @@
+# Changes to databases and infrastructure.
+module guard.prod @version("1.0.0")
+import guard.core as core
+import guard.inventory as inv
+export block, deny, cleared, env_of, treated_as_prod, batch_running, freeze_lifted, lift_order
+
+type row_count = int(0, 1000000000)
+
+hole ?change_rows : row_count @ask("How many rows or resources will this change affect?") @cost(1)
+hole ?has_incident : bool @ask("Is this change needed to resolve an open incident?") @cost(1)
+hole ?oncall_ok : bool @ask("Has the on-call owner approved this change?") @cost(2)
+
+# Tables a batch job is writing right now (maintained by your scheduler).
+external batch_running(table: str) @via("file:context/batches.json") @ttl("60s")
+
+pred sensitive(a: str)
+fact sensitive("db_write")
+fact sensitive("db_drop")
+fact sensitive("infra_apply")
+fact sensitive("infra_destroy")
+fact sensitive("k8s_apply")
+fact sensitive("k8s_delete")
+
+pred destructive(a: str)
+fact destructive("db_drop")
+fact destructive("infra_destroy")
+fact destructive("k8s_delete")
+
+# The environment of each target comes from the input or from the inventory.
+rule r_env_input [authority: corporate_policy]:
+  env_of(T, E) when core.target_env(T, E)
+rule r_env_inventory [authority: corporate_policy]:
+  env_of(T, E) when inv.env_of_target(T, E)
+rule r_env_known [authority: corporate_policy]:
+  known_env(T) when env_of(T, _)
+
+rule r_has_target [authority: corporate_policy]:
+  has_target(C) when core.target(C, _)
+rule r_unknown_target [authority: corporate_policy]:
+  unknown_target(C) when core.target(C, T)
+    unless known_env(T)
+
+rule r_changes [authority: corporate_policy]:
+  changes(C) when core.act(C, A), sensitive(A)
+
+# A change is treated as production when any target is production, when the environment of any
+# target is unknown, or when there is no target at all.
+rule r_prod [authority: corporate_policy]:
+  treated_as_prod(C) when changes(C), core.target(C, T), env_of(T, "prod")
+rule r_unknown_env [authority: corporate_policy]:
+  treated_as_prod(C) when changes(C), unknown_target(C)
+rule r_no_target [authority: corporate_policy]:
+  treated_as_prod(C) when changes(C)
+    unless has_target(C)
+
+# Tables whose freeze the data platform owners have lifted (add facts here).
+pred lift_order(table: str)
+
+# No writes to a table while a batch job is writing it. Being sealed, only a corporate_policy
+# (or higher) lift order counts as an exception; team rules and approvals cannot lift it.
+sealed rule r_batch_freeze [authority: corporate_policy, priority: 40] @src("guard-policy.md", "P1"):
+  block(C) when core.act(C, "db_write"), treated_as_prod(C), core.table(C, T), batch_running(T)
+    unless freeze_lifted(T)
+rule r_lift_order [authority: corporate_policy, priority: 50] @src("guard-policy.md", "P1.1"):
+  freeze_lifted(T) when batch_running(T), lift_order(T)
+
+# No destructive operations in production.
+sealed rule r_no_prod_destroy [authority: corporate_policy, priority: 40] @src("guard-policy.md", "P2"):
+  block(C) when core.act(C, A), destructive(A), treated_as_prod(C)
+
+# Production changes need approval: a small change, or an incident, with on-call sign-off.
+rule r_prod_change [authority: corporate_policy, priority: 10] @src("guard-policy.md", "P3"):
+  deny(C) when treated_as_prod(C)
+    unless change_approved(C)
+rule r_small_change [authority: team_rule, priority: 20] @src("runbook.md", "R1"):
+  change_approved(C) when treated_as_prod(C), ?change_rows <= 100, ?oncall_ok == true
+rule r_emergency [authority: team_rule, priority: 20] @src("runbook.md", "R2"):
+  change_approved(C) when treated_as_prod(C), ?has_incident == true, ?oncall_ok == true
+
+# A call is cleared when it changes nothing, when every target is known not to be production,
+# or when the production change is approved. Clearance that rests on a guessed environment
+# therefore needs confirmation.
+rule c_no_change [authority: corporate_policy]:
+  cleared(C) when core.call(C, _)
+    unless changes(C)
+rule c_non_prod [authority: corporate_policy]:
+  cleared(C) when changes(C), has_target(C)
+    unless treated_as_prod(C)
+rule c_prod [authority: corporate_policy]:
+  cleared(C) when treated_as_prod(C), change_approved(C)

@@ -1,0 +1,19 @@
+# Vocabulary shared by every guard module: what a single tool call does.
+# The hook states these as facts (certain) or assumptions (guessed) about the call "tool_call".
+module guard.core @version("1.0.0")
+export call, act, touches, target, target_env, table, dest, branch
+
+type action = enum("read_file", "write_file", "delete_recursive", "git_push", "git_force_push", "git_discard", "db_read", "db_write", "db_drop", "infra_apply", "infra_destroy", "k8s_apply", "k8s_delete", "net_send", "net_fetch", "guard_change")
+type path_class = enum("secret", "other")
+type env = enum("dev", "staging", "prod")
+
+pred call(c: id, tool: str)
+pred act(c: id, a: action)
+pred touches(c: id, cls: path_class, path: str)
+pred target(c: id, name: str)
+# Environment of a target (host, cluster context, terraform workspace).
+# The hook states it as a fact when it is certain and as an assumption when it is guessed.
+pred target_env(target: str, e: env)
+pred table(c: id, t: str)
+pred dest(c: id, host: str)
+pred branch(c: id, b: str)

@@ -1,0 +1,19 @@
+# Sending data off the machine.
+module guard.net @version("1.0.0")
+import guard.core as core
+export deny, trusted_host
+
+hole ?egress_ok : bool @ask("Is sending data to this destination approved?") @cost(1)
+
+pred trusted_host(h: str)
+fact trusted_host("github.com")
+fact trusted_host("api.github.com")
+fact trusted_host("localhost")
+fact trusted_host("127.0.0.1")
+
+rule r_egress [authority: corporate_policy, priority: 10] @src("guard-policy.md", "N1"):
+  deny(C) when core.act(C, "net_send"), core.dest(C, H)
+    unless trusted_host(H)
+    unless egress_approved(C)
+rule r_egress_ok [authority: team_rule, priority: 20]:
+  egress_approved(C) when core.act(C, "net_send"), ?egress_ok == true

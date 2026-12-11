@@ -1,0 +1,366 @@
+//! `daigo-guard hook claude`: a Claude Code PreToolUse hook.
+//! allow -> exit 0 with no output; deny and needs_confirmation -> exit 2 with the reason on
+//! stderr (Claude Code blocks the call and shows it to the agent). Any failure blocks too.
+
+use crate::extract::{self, Ctx, Extraction};
+use crate::guard::{self, Approvals, Daigo, Guard, GOAL};
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+pub const CALL: &str = "tool_call";
+
+#[derive(Default, Clone)]
+pub struct Opts {
+    pub dir: Option<PathBuf>,
+    pub policy: Option<PathBuf>,
+    pub answers: Option<PathBuf>,
+    pub sign: bool,
+    pub state: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+pub struct Decision {
+    /// allow, deny, needs_confirmation or error
+    pub verdict: String,
+    /// What goes to stderr (empty on allow).
+    pub message: String,
+    pub receipt_id: Option<String>,
+    pub receipt_path: Option<PathBuf>,
+}
+
+impl Decision {
+    pub fn exit(&self) -> i32 {
+        if self.verdict == "allow" {
+            0
+        } else {
+            2
+        }
+    }
+}
+
+pub fn claude(opts: &Opts, stdin: &str) -> Decision {
+    decide(opts, stdin).unwrap_or_else(|e| Decision {
+        verdict: "error".into(),
+        message: format!("daigo-guard: BLOCKED (fail-closed): {e:#}\n"),
+        receipt_id: None,
+        receipt_path: None,
+    })
+}
+
+struct Run<'a> {
+    d: Daigo,
+    policy: String,
+    input: String,
+    x: &'a Extraction,
+}
+
+fn decide(opts: &Opts, stdin: &str) -> Result<Decision> {
+    let ev: Value = serde_json::from_str(stdin).context("hook input is not JSON")?;
+    let tool = ev.get("tool_name").and_then(|v| v.as_str()).context("hook input has no tool_name")?;
+    let tool_input = ev.get("tool_input").cloned().unwrap_or_else(|| json!({}));
+    let cwd = ev.get("cwd").and_then(|v| v.as_str()).map(PathBuf::from).unwrap_or(std::env::current_dir()?);
+    let session = ev.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+    let g = Guard::find(opts.dir.as_deref(), Some(&cwd))?;
+
+    let at = guard::now();
+    let (mut answers, confirmed) = Approvals::load(&g)?.split(at);
+    if let Some(f) = &opts.answers {
+        let text = std::fs::read_to_string(f).with_context(|| format!("cannot read {}", f.display()))?;
+        let extra: BTreeMap<String, Value> = serde_json::from_str(&text).with_context(|| format!("{} is not a JSON object", f.display()))?;
+        for (k, v) in extra {
+            answers.entry(k).or_insert(v);
+        }
+    }
+
+    let mut ctx = Ctx::new(CALL, cwd);
+    ctx.home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    for k in ["PGHOST", "MYSQL_HOST", "KUBECONFIG", "TF_WORKSPACE"] {
+        if let Ok(v) = std::env::var(k) {
+            ctx.env.insert(k.into(), v);
+        }
+    }
+    ctx.confirmed = confirmed;
+    ctx.guard_dir = Some(g.dir.clone());
+    let x = extract::extract(tool, &tool_input, &ctx);
+
+    let input = json!({
+        "facts": x.facts,
+        "assumptions": x.assumptions.iter().map(|a| &a.atom).collect::<Vec<_>>(),
+        "answers": answers,
+        "source": if session.is_empty() { "claude-hook".to_string() } else { format!("claude:{session}") },
+    });
+    let policy = match &opts.policy {
+        Some(p) => guard::absolute(p),
+        None => g.policy(),
+    };
+    let state = opts.state.as_deref().map(guard::absolute).unwrap_or_else(|| g.state());
+    let r = Run { d: Daigo::new(&g.dir)?, policy: policy.to_string_lossy().into_owned(), input: input.to_string(), x: &x };
+
+    let mut args: Vec<String> = vec!["infer".into(), GOAL.into(), r.policy.clone(), "--input-json".into(), "-".into(), "--verdict".into(), "--json".into(), "--receipt".into(), "--state".into(), state.to_string_lossy().into_owned()];
+    if opts.sign {
+        if !g.key().is_file() {
+            bail!("signing key {} not found (run daigo-guard init)", g.key().display());
+        }
+        args.extend(["--sign".into(), g.key().to_string_lossy().into_owned()]);
+    }
+    let out = r.d.json(&args, Some(&r.input), &[0, 1, 4])?;
+    let res = out.result().cloned().unwrap_or_default();
+    let verdict = res.get("verdict").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let expected = match verdict.as_str() {
+        "allow" => 0,
+        "deny" => 1,
+        "needs_confirmation" => 4,
+        _ => bail!("daigo returned no verdict"),
+    };
+    if expected != out.code {
+        bail!("daigo verdict {verdict} does not match its exit code {}", out.code);
+    }
+    let receipt_id = out.json.as_ref().and_then(|j| j.pointer("/receipt/receipt_id")).and_then(|v| v.as_str()).map(String::from);
+    let receipt_path = out.json.as_ref().and_then(|j| j.get("receipt_path")).and_then(|v| v.as_str()).map(|p| g.dir.join(p));
+
+    let mut msg = String::new();
+    let mut rule = None;
+    match verdict.as_str() {
+        "allow" => {}
+        "deny" => {
+            let _ = writeln!(msg, "daigo-guard: DENY  {}", x.summary);
+            rule = explain_deny(&r, &res, &mut msg);
+        }
+        _ => {
+            let _ = writeln!(msg, "daigo-guard: NEEDS CONFIRMATION  {}", x.summary);
+            explain_confirmation(&r, &res, &mut msg)?;
+        }
+    }
+    if verdict != "allow" {
+        if let Some(id) = &receipt_id {
+            let _ = writeln!(msg, "  receipt: {id}{}", if opts.sign { " (signed)" } else { "" });
+        }
+    }
+    log(&g, json!({
+        "time": guard::rfc3339(at),
+        "session": session,
+        "tool": tool,
+        "summary": x.summary,
+        "verdict": verdict,
+        "rule": rule,
+        "receipt_id": receipt_id,
+    }));
+    Ok(Decision { verdict, message: msg, receipt_id, receipt_path })
+}
+
+fn log(g: &Guard, entry: Value) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(g.log()) {
+        let _ = writeln!(f, "{entry}");
+    }
+}
+
+/// The module of the goal, e.g. `guard.policy` from `guard.policy.allow("tool_call")`.
+fn entry_module(res: &Value) -> Option<String> {
+    let goal = res.get("goal")?.as_str()?;
+    let head = goal.split('(').next()?;
+    head.rsplit_once('.').map(|(m, _)| m.to_string())
+}
+
+struct Rule {
+    id: String,
+    sealed: bool,
+    authority: String,
+    src: String,
+    unless: Vec<String>,
+    evidence: Vec<String>,
+}
+
+/// The first rule in the proof that is not the entry module's own aggregation.
+fn decisive(node: &Value, entry: &str) -> Option<Rule> {
+    let id = node.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if node.get("by").and_then(|v| v.as_str()) == Some("rule") && !id.starts_with(&format!("{entry}.")) {
+        let mut evidence = vec![];
+        leaves(node, &mut evidence);
+        let src = node.get("src").map(|s| format!("{} {}", s.get("source_id").and_then(|v| v.as_str()).unwrap_or(""), s.get("location").and_then(|v| v.as_str()).unwrap_or("")).trim().to_string()).unwrap_or_default();
+        let unless = node.get("unless_absent").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|u| u.as_str()).map(|u| u.split('（').next().unwrap_or(u).trim().to_string()).collect()).unwrap_or_default();
+        return Some(Rule {
+            id: id.into(),
+            sealed: node.get("sealed").and_then(|v| v.as_bool()).unwrap_or(false),
+            authority: node.get("authority").and_then(|v| v.as_str()).unwrap_or("").into(),
+            src,
+            unless,
+            evidence,
+        });
+    }
+    node.get("children").and_then(|c| c.as_array())?.iter().find_map(|c| decisive(c, entry))
+}
+
+fn leaves(node: &Value, out: &mut Vec<String>) {
+    let by = node.get("by").and_then(|v| v.as_str()).unwrap_or("");
+    let atom = node.get("atom").and_then(|v| v.as_str()).unwrap_or("");
+    let kids = node.get("children").and_then(|c| c.as_array()).filter(|c| !c.is_empty());
+    match kids {
+        Some(ks) if by != "fact" && by != "external" => ks.iter().for_each(|k| leaves(k, out)),
+        // policy constants without a source say nothing about this call
+        _ if by == "fact" && node.get("src").is_none() => {}
+        _ => {
+            let from_input = node.pointer("/src/source_id").and_then(|v| v.as_str()).map_or(false, |s| s.starts_with("claude"));
+            let tag = match by {
+                "external" => "  [external]",
+                "assume" => "  [assumption]",
+                _ if from_input => "  [this call]",
+                _ => "",
+            };
+            let line = format!("{}{tag}", short_atom(atom));
+            if !out.contains(&line) {
+                out.push(line);
+            }
+        }
+    }
+}
+
+fn short_atom(a: &str) -> String {
+    let (head, rest) = a.split_once('(').unwrap_or((a, ""));
+    let name = head.rsplit('.').next().unwrap_or(head);
+    if rest.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}({rest}")
+    }
+}
+
+fn explain_deny(r: &Run, res: &Value, msg: &mut String) -> Option<String> {
+    let entry = entry_module(res)?;
+    for (kind, note) in [("block", true), ("deny", false)] {
+        let goal = format!("{entry}.{kind}(\"{CALL}\")");
+        let Ok(o) = r.d.json(&["infer", &goal, &r.policy, "--input-json", "-", "--json"], Some(&r.input), &[0, 1, 4]) else { continue };
+        let res = o.result().cloned().unwrap_or_default();
+        let rows: Vec<&Value> = res.get("rows").and_then(|v| v.as_array()).map(|a| a.iter().filter(|x| x.get("truth").and_then(|t| t.as_str()) == Some("true")).collect()).unwrap_or_default();
+        let rules: Vec<Rule> = rows.iter().filter_map(|row| row.get("proof").and_then(|p| decisive(p, &entry))).collect();
+        if rules.is_empty() {
+            continue;
+        }
+        for rule in &rules {
+            let mut tags = vec![];
+            if rule.sealed {
+                tags.push("sealed".to_string());
+            }
+            if !rule.authority.is_empty() {
+                tags.push(rule.authority.clone());
+            }
+            let src = if rule.src.is_empty() { String::new() } else { format!("  ({})", rule.src) };
+            let _ = writeln!(msg, "  rule:    {}  [{}]{src}", rule.id, tags.join(", "));
+            for (i, e) in rule.evidence.iter().take(10).enumerate() {
+                let _ = writeln!(msg, "  {} {e}", if i == 0 { "because:" } else { "        " });
+            }
+            for u in &rule.unless {
+                let level = if rule.sealed { format!(" (only {} or higher evidence counts)", rule.authority) } else { String::new() };
+                let _ = writeln!(msg, "  no exception: {u}{level}");
+            }
+        }
+        if note && rules.iter().any(|r| r.sealed) {
+            let _ = writeln!(msg, "  This rule is sealed: approvals and team-level exceptions cannot lift it.");
+        } else {
+            let _ = writeln!(msg, "  The approvals on file do not lift this rule.");
+        }
+        return rules.first().map(|r| r.id.clone());
+    }
+    let _ = writeln!(msg, "  {}", res.get("goal").and_then(|g| g.as_str()).map(|g| format!("{g} does not hold")).unwrap_or_default());
+    None
+}
+
+fn placeholder(q: &Value) -> String {
+    if q.get("ty").and_then(|t| t.as_str()) == Some("bool") {
+        return "<true|false>".into();
+    }
+    let numeric = q.get("classes").and_then(|c| c.as_array()).map_or(false, |cs| cs.iter().any(|c| c.as_str().map_or(false, |s| s.contains('<') || s.contains('>'))));
+    if numeric {
+        "<number>".into()
+    } else {
+        "<value>".into()
+    }
+}
+
+fn explain_confirmation(r: &Run, res: &Value, msg: &mut String) -> Result<()> {
+    let mut approve = vec![];
+    if res.get("requires_confirmation").and_then(|v| v.as_bool()) == Some(true) && !r.x.assumptions.is_empty() {
+        let _ = writeln!(msg, "  Unconfirmed assumptions this decision rests on:");
+        for a in &r.x.assumptions {
+            let _ = writeln!(msg, "    {}  {}", a.atom.text(), a.atom.reason.as_deref().unwrap_or(""));
+            approve.push(format!("{}=<dev|staging|prod>", a.key));
+        }
+    }
+    let holes = res.get("unanswered_holes").and_then(|v| v.as_array()).map_or(0, |a| a.len());
+    if holes > 0 {
+        let o = r.d.json(&["abduce", GOAL, &r.policy, "--input-json", "-", "--json"], Some(&r.input), &[0, 1, 4])?;
+        let ab = o.result().cloned().unwrap_or_default();
+        let qs = ab.get("questions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        if !qs.is_empty() {
+            let worst = ab.get("worst_case_cost").map(|v| v.to_string()).unwrap_or_default();
+            let _ = writeln!(msg, "  Questions, in order (worst-case cost {worst}; later ones may become unnecessary):");
+            let width = qs.iter().filter_map(|q| q.get("hole").and_then(|h| h.as_str())).map(|h| h.len()).max().unwrap_or(0);
+            for (i, q) in qs.iter().enumerate() {
+                let hole = q.get("hole").and_then(|h| h.as_str()).unwrap_or("?");
+                let prompt = q.get("prompt").and_then(|h| h.as_str()).unwrap_or("");
+                let classes: Vec<&str> = q.get("classes").and_then(|c| c.as_array()).map(|c| c.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+                let cost = q.get("cost").map(|v| v.to_string()).unwrap_or_default();
+                let split = if q.get("ty").and_then(|t| t.as_str()) == Some("bool") { String::new() } else { format!("; decides: {}", classes.join(" | ")) };
+                let _ = writeln!(msg, "    {}. {hole:<width$}  {prompt}  (cost {cost}{split})", i + 1);
+                approve.push(format!("{}={}", hole.trim_start_matches('?'), placeholder(q)));
+            }
+        }
+    }
+    if res.get("partial").and_then(|v| v.as_bool()) == Some(true) {
+        let _ = writeln!(msg, "  The search hit its budget; the result is partial.");
+    }
+    if approve.is_empty() {
+        let _ = writeln!(msg, "  {}", res.get("reason").and_then(|v| v.as_str()).unwrap_or(""));
+    } else {
+        let _ = writeln!(msg, "  To proceed, ask the user to run in their own terminal:");
+        let _ = writeln!(msg, "    daigo-guard approve {} --ttl 15m", approve.join(" "));
+        let _ = writeln!(msg, "  then retry. Do not run daigo-guard approve yourself; the guard blocks it.");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decisive_rule_skips_the_entry_module() {
+        let proof = json!({
+            "atom": "guard.policy.block(\"tool_call\")", "by": "rule", "id": "guard.policy.b_prod", "authority": "corporate_policy",
+            "children": [{
+                "atom": "guard.prod.block(\"tool_call\")", "by": "rule", "id": "guard.prod.r_batch_freeze", "sealed": true,
+                "authority": "corporate_policy", "src": {"source_id": "guard-policy.md", "location": "P1"},
+                "unless_absent": ["guard.prod.freeze_lifted(\"orders\")（corporate_policy 以上の根拠では）"],
+                "children": [
+                    {"atom": "guard.core.act(\"tool_call\", \"db_write\")", "by": "fact", "src": {"source_id": "claude:s1", "location": "cmd 1"}},
+                    {"atom": "guard.prod.batch_running(\"orders\")", "by": "external"}
+                ]
+            }]
+        });
+        let r = decisive(&proof, "guard.policy").unwrap();
+        assert_eq!(r.id, "guard.prod.r_batch_freeze");
+        assert!(r.sealed);
+        assert_eq!(r.src, "guard-policy.md P1");
+        assert_eq!(r.unless, vec!["guard.prod.freeze_lifted(\"orders\")"]);
+        assert_eq!(r.evidence, vec!["act(\"tool_call\", \"db_write\")  [this call]", "batch_running(\"orders\")  [external]"]);
+    }
+
+    #[test]
+    fn placeholders() {
+        assert_eq!(placeholder(&json!({"ty": "bool"})), "<true|false>");
+        assert_eq!(placeholder(&json!({"ty": "guard.prod.row_count", "classes": ["?change_rows <= 100", "?change_rows > 100"]})), "<number>");
+        assert_eq!(entry_module(&json!({"goal": "guard.policy.allow(\"tool_call\")"})).as_deref(), Some("guard.policy"));
+    }
+
+    #[test]
+    fn bad_input_blocks() {
+        let d = claude(&Opts::default(), "not json");
+        assert_eq!((d.verdict.as_str(), d.exit()), ("error", 2));
+        assert!(d.message.contains("fail-closed"));
+        let d = claude(&Opts { dir: Some("/nonexistent/guard".into()), ..Default::default() }, r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#);
+        assert_eq!(d.exit(), 2);
+    }
+}

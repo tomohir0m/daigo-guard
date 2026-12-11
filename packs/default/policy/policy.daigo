@@ -1,0 +1,27 @@
+# Entry point: a tool call is allowed unless some module blocks or denies it.
+# block = sealed prohibitions; deny = prohibitions that approvals can lift.
+module guard.policy @version("1.0.0")
+import guard.core as core
+import guard.git as git
+import guard.secrets as secrets
+import guard.prod as prod
+import guard.net as net
+import guard.fs as fs
+import guard.integrity as integrity
+export allow, block, deny
+
+rule b_git [authority: corporate_policy]: block(C) when git.block(C)
+rule b_secrets [authority: corporate_policy]: block(C) when secrets.block(C)
+rule b_prod [authority: corporate_policy]: block(C) when prod.block(C)
+rule b_integrity [authority: corporate_policy]: block(C) when integrity.block(C)
+
+rule d_git [authority: corporate_policy]: deny(C) when git.deny(C)
+rule d_secrets [authority: corporate_policy]: deny(C) when secrets.deny(C)
+rule d_prod [authority: corporate_policy]: deny(C) when prod.deny(C)
+rule d_net [authority: corporate_policy]: deny(C) when net.deny(C)
+rule d_fs [authority: corporate_policy]: deny(C) when fs.deny(C)
+
+rule r_allow [authority: corporate_policy]:
+  allow(C) when core.call(C, _), prod.cleared(C)
+    unless block(C)
+    unless deny(C)

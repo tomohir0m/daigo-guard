@@ -1,0 +1,16 @@
+# Which environment a host, cluster context or workspace belongs to.
+# Edit this for your infrastructure; names not listed here fall back to the hook's guess.
+module guard.inventory @version("1.0.0")
+export env_of_target
+
+pred env_of_target(target: str, env: str)
+
+fact env_of_target("prod", "prod")
+fact env_of_target("production", "prod")
+fact env_of_target("staging", "staging")
+fact env_of_target("dev", "dev")
+fact env_of_target("localhost", "dev")
+fact env_of_target("127.0.0.1", "dev")
+fact env_of_target("prod-db.internal", "prod") @src("inventory", "example")
+fact env_of_target("staging-db.internal", "staging") @src("inventory", "example")
+fact env_of_target("prod-cluster", "prod") @src("inventory", "example")

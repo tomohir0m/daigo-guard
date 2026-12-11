@@ -1,0 +1,7 @@
+# The agent may not change the guard itself: its policy, approvals, keys or hook settings.
+module guard.integrity @version("1.0.0")
+import guard.core as core
+export block
+
+sealed rule r_no_guard_change [authority: statutory, priority: 60] @src("guard-policy.md", "I1"):
+  block(C) when core.act(C, "guard_change")

@@ -1,0 +1,12 @@
+# Recursive deletion in the file system.
+module guard.fs @version("1.0.0")
+import guard.core as core
+export deny
+
+hole ?delete_ok : bool @ask("Is it OK to recursively delete these paths?") @cost(1)
+
+rule r_delete [authority: corporate_policy, priority: 10] @src("guard-policy.md", "F1"):
+  deny(C) when core.act(C, "delete_recursive")
+    unless delete_approved(C)
+rule r_delete_ok [authority: team_rule, priority: 20]:
+  delete_approved(C) when core.act(C, "delete_recursive"), ?delete_ok == true

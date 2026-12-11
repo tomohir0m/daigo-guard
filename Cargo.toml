@@ -1,0 +1,19 @@
+[package]
+name = "daigo-guard"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Tomohiro MIYAMAE"]
+description = "Guards AI agent tool calls with daigo: sealed rules, minimal questions, signed receipts"
+repository = "https://github.com/tomohir0m/daigo-guard"
+readme = "README.md"
+# Copyright 2026 Tomohiro MIYAMAE
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+strip = true

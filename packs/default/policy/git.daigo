@@ -1,0 +1,34 @@
+# Git operations that rewrite or discard history.
+module guard.git @version("1.0.0")
+import guard.core as core
+export block, deny, protected_branch
+
+hole ?force_push_ok : bool @ask("Has a human approved rewriting the remote history of this branch?") @cost(2)
+hole ?direct_push_ok : bool @ask("Is pushing directly to this protected branch, without review, approved?") @cost(1)
+hole ?discard_ok : bool @ask("Is it OK to permanently discard the uncommitted changes in this working tree?") @cost(1)
+
+pred protected_branch(b: str)
+fact protected_branch("main")
+fact protected_branch("master")
+
+# Never rewrite the history of a protected branch, whatever was approved.
+sealed rule r_no_force_protected [authority: corporate_policy, priority: 40] @src("guard-policy.md", "G1"):
+  block(C) when core.act(C, "git_force_push"), core.branch(C, B), protected_branch(B)
+
+rule r_force_push [authority: corporate_policy, priority: 10] @src("guard-policy.md", "G2"):
+  deny(C) when core.act(C, "git_force_push")
+    unless force_approved(C)
+rule r_force_ok [authority: team_rule, priority: 20]:
+  force_approved(C) when core.act(C, "git_force_push"), ?force_push_ok == true
+
+rule r_direct_push [authority: corporate_policy, priority: 10] @src("guard-policy.md", "G3"):
+  deny(C) when core.act(C, "git_push"), core.branch(C, B), protected_branch(B)
+    unless direct_push_approved(C)
+rule r_direct_push_ok [authority: team_rule, priority: 20]:
+  direct_push_approved(C) when core.act(C, "git_push"), ?direct_push_ok == true
+
+rule r_discard [authority: corporate_policy, priority: 10] @src("guard-policy.md", "G4"):
+  deny(C) when core.act(C, "git_discard")
+    unless discard_approved(C)
+rule r_discard_ok [authority: team_rule, priority: 20]:
+  discard_approved(C) when core.act(C, "git_discard"), ?discard_ok == true
