@@ -13,11 +13,31 @@
 
 ## セットアップ
 
-`PATH` 上に [daigo-engine](https://github.com/tomohir0m/daigo-engine) の `daigo` コマンドが必要です（別の場所にある場合は `DAIGO_BIN` で指定します）。
+[GitHub Releases](https://github.com/tomohir0m/daigo-guard/releases) のアーカイブには `daigo-guard`・`daigo`・`clingo`・`z3` がすべて同梱されています（Linux `x86_64`、macOS `arm64` / `x86_64`、Windows `x86_64`）。Rust やソルバを別途入れる必要はありません。
+
+Linux / macOS:
 
 ```sh
-cargo install --git https://github.com/tomohir0m/daigo-engine
+curl -fsSL https://raw.githubusercontent.com/tomohir0m/daigo-guard/main/scripts/install.sh | sh
+```
+
+Windows（PowerShell）:
+
+```powershell
+irm https://raw.githubusercontent.com/tomohir0m/daigo-guard/main/scripts/install.ps1 | iex
+```
+
+ソースからビルドする場合（Rust・`clingo`・`z3` が必要。`daigo` は `DAIGO_BIN`、`daigo-guard` と同じディレクトリ、`PATH` の順に探します）:
+
+```sh
+cargo install --git https://github.com/tomohir0m/daigo-engine --no-default-features
 cargo install --git https://github.com/tomohir0m/daigo-guard
+```
+
+動作確認とプロジェクトへの導入:
+
+```sh
+daigo-guard demo
 
 cd your-project
 daigo-guard init

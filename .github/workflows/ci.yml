@@ -9,9 +9,13 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CLINGO_VERSION: v5.8.3
+  Z3_VERSION: 5.4.1
+
 jobs:
-  test:
-    name: Test (unit, e2e & demo)
+  test-linux:
+    name: Test (Linux)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -29,7 +33,101 @@ jobs:
         run: cargo install --git https://github.com/tomohir0m/daigo-engine --no-default-features --locked
 
       - name: Run unit and e2e tests
-        run: cargo test -- --nocapture
+        run: cargo test --locked -- --nocapture
 
       - name: Smoke test demo
-        run: cargo run --release -- demo
+        run: cargo run --release --locked -- demo
+
+  test-macos:
+    name: Test (macOS)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install solvers
+        run: brew install clingo z3
+
+      - name: Install daigo (core only)
+        run: cargo install --git https://github.com/tomohir0m/daigo-engine --no-default-features --locked
+
+      - name: Run unit and e2e tests
+        run: cargo test --locked
+
+      - name: Smoke test demo
+        run: cargo run --release --locked -- demo
+
+  test-windows:
+    name: Test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cache static clingo binary
+        id: clingo-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/solvers/clingo.exe
+          key: clingo-${{ env.CLINGO_VERSION }}-windows-x64-static
+
+      - name: Build static clingo (on cache miss)
+        if: steps.clingo-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          choco install -y winflexbison3 --no-progress
+          python -m pip install --quiet re2c
+          $bison = (Get-Command win_bison.exe).Source
+          $re2c = (Get-Command re2c.exe).Source
+          git clone --depth 1 --branch $env:CLINGO_VERSION --recurse-submodules --shallow-submodules https://github.com/potassco/clingo.git "$env:RUNNER_TEMP/clingo-src"
+          cmake -S "$env:RUNNER_TEMP/clingo-src" -B "$env:RUNNER_TEMP/clingo-build" `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCLINGO_BUILD_STATIC=ON `
+            -DCLINGO_BUILD_WITH_PYTHON=OFF `
+            -DCLINGO_BUILD_WITH_LUA=OFF `
+            -DCLINGO_BUILD_APPS=ON `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+            "-DBISON_EXECUTABLE=$bison" `
+            "-DRE2C_EXECUTABLE=$re2c"
+          cmake --build "$env:RUNNER_TEMP/clingo-build" --config Release --target clingo --parallel
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/solvers" | Out-Null
+          Copy-Item "$env:RUNNER_TEMP/clingo-build/bin/Release/clingo.exe" "$env:RUNNER_TEMP/solvers/clingo.exe"
+
+      - name: Download z3 binary
+        shell: pwsh
+        run: |
+          $z3dir = "$env:RUNNER_TEMP/z3"
+          $zip = "$env:RUNNER_TEMP/z3.zip"
+          curl.exe -fsSL "https://github.com/Z3Prover/z3/releases/download/z3-$env:Z3_VERSION/z3-$env:Z3_VERSION-x64-win.zip" -o $zip
+          Expand-Archive -Path $zip -DestinationPath $z3dir -Force
+          $bin = Join-Path $z3dir "z3-$env:Z3_VERSION-x64-win/bin"
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/solvers" | Out-Null
+          Copy-Item "$bin/z3.exe" "$env:RUNNER_TEMP/solvers/"
+          Get-ChildItem "$bin" -Include "vcruntime140*.dll","msvcp140*.dll","vcomp140.dll" | Copy-Item -Destination "$env:RUNNER_TEMP/solvers/"
+
+      - name: Install daigo (core only)
+        run: cargo install --git https://github.com/tomohir0m/daigo-engine --no-default-features --locked
+
+      - name: Run unit and e2e tests
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:RUNNER_TEMP\solvers;$env:PATH"
+          cargo test --locked
+
+      - name: Smoke test portable bundle (demo)
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          $bundle = "$env:RUNNER_TEMP/bundle"
+          New-Item -ItemType Directory -Force $bundle | Out-Null
+          Copy-Item "target/release/daigo-guard.exe" $bundle
+          Copy-Item (Get-Command daigo.exe).Source $bundle
+          Copy-Item "$env:RUNNER_TEMP/solvers/*" $bundle
+          & (Join-Path $bundle "daigo-guard.exe") demo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

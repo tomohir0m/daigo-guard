@@ -190,6 +190,36 @@ pub fn parse_value(s: &str) -> Value {
     }
 }
 
+fn replace_file(from: &Path, to: &Path) -> Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to).with_context(|| format!("cannot replace {}", to.display()))
+    }
+    #[cfg(windows)]
+    {
+        if std::fs::rename(from, to).is_ok() {
+            return Ok(());
+        }
+        let bak = to.with_extension(format!("bak{}", std::process::id()));
+        let _ = std::fs::remove_file(&bak);
+        if to.exists() {
+            std::fs::rename(to, &bak).with_context(|| format!("cannot back up {}", to.display()))?;
+        }
+        match std::fs::rename(from, to) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&bak);
+                Ok(())
+            }
+            Err(e) => {
+                if bak.exists() {
+                    let _ = std::fs::rename(&bak, to);
+                }
+                Err(e).with_context(|| format!("cannot replace {}", to.display()))
+            }
+        }
+    }
+}
+
 /// Like `write_atomic`, but the file is readable and writable by the owner only (0600 on Unix).
 pub fn write_private(path: &Path, text: &str) -> Result<()> {
     if let Some(d) = path.parent() {
@@ -205,7 +235,7 @@ pub fn write_private(path: &Path, text: &str) -> Result<()> {
     f.set_permissions(<std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600))?;
     f.write_all(text.as_bytes()).with_context(|| format!("cannot write {}", tmp.display()))?;
     drop(f);
-    std::fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))
+    replace_file(&tmp, path)
 }
 
 /// Whether the session has read a secret file (recorded in state/taint.json).
@@ -244,7 +274,7 @@ pub fn write_atomic(path: &Path, text: &str) -> Result<()> {
     }
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     std::fs::write(&tmp, text).with_context(|| format!("cannot write {}", tmp.display()))?;
-    std::fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))
+    replace_file(&tmp, path)
 }
 
 /// Holes declared in the policy (`hole ?name : ...`), without the `?`.
@@ -298,6 +328,11 @@ impl Out {
     }
 }
 
+fn find_sibling_daigo(exe: &Path, name: &str) -> Option<PathBuf> {
+    let candidate = exe.parent()?.join(name);
+    candidate.is_file().then_some(candidate)
+}
+
 pub fn locate_daigo() -> Result<PathBuf> {
     if let Some(b) = std::env::var_os("DAIGO_BIN") {
         let p = PathBuf::from(b);
@@ -307,13 +342,25 @@ pub fn locate_daigo() -> Result<PathBuf> {
         bail!("DAIGO_BIN is {}, which is not a file", p.display());
     }
     let exe = if cfg!(windows) { "daigo.exe" } else { "daigo" };
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(p) = find_sibling_daigo(&cur, exe) {
+            return Ok(p);
+        }
+        if let Ok(real) = cur.canonicalize() {
+            if real != cur {
+                if let Some(p) = find_sibling_daigo(&real, exe) {
+                    return Ok(p);
+                }
+            }
+        }
+    }
     for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
         let p = dir.join(exe);
         if p.is_file() {
             return Ok(p);
         }
     }
-    bail!("daigo not found: put it on PATH or set DAIGO_BIN")
+    bail!("daigo not found: put it next to daigo-guard, on PATH, or set DAIGO_BIN")
 }
 
 impl Daigo {
@@ -407,5 +454,21 @@ mod tests {
         assert_eq!(a.consume("aaaa"), 1);
         assert_eq!(a.consume("aaaa"), 0);
         assert_eq!(a.approvals.len(), 2);
+    }
+
+    #[test]
+    fn sibling_daigo_and_overwrite() {
+        let dir = std::env::temp_dir().join(format!("daigo-guard-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe_name = if cfg!(windows) { "daigo.exe" } else { "daigo" };
+        let fake_guard = dir.join(if cfg!(windows) { "daigo-guard.exe" } else { "daigo-guard" });
+        let fake_daigo = dir.join(exe_name);
+        assert_eq!(find_sibling_daigo(&fake_guard, exe_name), None);
+        write_atomic(&fake_daigo, "v1").unwrap();
+        write_atomic(&fake_daigo, "v2").unwrap();
+        assert_eq!(std::fs::read_to_string(&fake_daigo).unwrap(), "v2");
+        assert_eq!(find_sibling_daigo(&fake_guard, exe_name), Some(fake_daigo));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

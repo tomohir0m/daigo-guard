@@ -13,11 +13,31 @@ Call it directly from any agent or script (`daigo-guard check`), pipe JSON from 
 
 ## Quick start
 
-Requires `daigo` from [daigo-engine](https://github.com/tomohir0m/daigo-engine) on `PATH` (or via `DAIGO_BIN`).
+Prebuilt bundles on [GitHub Releases](https://github.com/tomohir0m/daigo-guard/releases) include `daigo-guard`, `daigo`, `clingo`, and `z3` for Linux (`x86_64`), macOS (`arm64` / `x86_64`), and Windows (`x86_64`). No separate solver or Rust toolchain installation is needed.
+
+Linux / macOS:
 
 ```sh
-cargo install --git https://github.com/tomohir0m/daigo-engine
+curl -fsSL https://raw.githubusercontent.com/tomohir0m/daigo-guard/main/scripts/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/tomohir0m/daigo-guard/main/scripts/install.ps1 | iex
+```
+
+Or build from source (requires Rust, `clingo`, `z3`; `daigo` is resolved from `DAIGO_BIN`, next to `daigo-guard`, or `PATH`):
+
+```sh
+cargo install --git https://github.com/tomohir0m/daigo-engine --no-default-features
 cargo install --git https://github.com/tomohir0m/daigo-guard
+```
+
+Try the self-contained demo or initialize a project:
+
+```sh
+daigo-guard demo
 
 cd your-project
 daigo-guard init
