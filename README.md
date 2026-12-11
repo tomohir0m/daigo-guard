@@ -5,9 +5,11 @@ English | [日本語](README.ja.md)
 [![CI](https://github.com/tomohir0m/daigo-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/tomohir0m/daigo-guard/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-PreToolUse hook for Claude Code backed by [daigo-engine](https://github.com/tomohir0m/daigo-engine).
+Pre-execution guard for AI agents, shell scripts, and CI pipelines, backed by [daigo-engine](https://github.com/tomohir0m/daigo-engine).
 
-Instead of regex blocklists or binary allow/deny rules, each tool call is evaluated against a `.daigo` policy. Decisions come back as `allow`, `deny`, or `needs_confirmation`, along with the decisive rule, any missing inputs that still matter, and an ed25519-signed receipt.
+Instead of regex blocklists or binary allow/deny rules, each command, file access, or URL fetch is evaluated against a `.daigo` policy. Decisions come back as `allow`, `deny`, or `needs_confirmation`, along with the decisive rule, the minimal set of questions needed to proceed, and an ed25519-signed receipt.
+
+Call it directly from any agent or script (`daigo-guard check`), pipe JSON from any tool harness (`daigo-guard hook generic`), or wire it into Claude Code (`daigo-guard hook claude`).
 
 ## Quick start
 
@@ -18,10 +20,31 @@ cargo install --git https://github.com/tomohir0m/daigo-engine
 cargo install --git https://github.com/tomohir0m/daigo-guard
 
 cd your-project
-daigo-guard init --install-claude
+daigo-guard init
 ```
 
-`init` copies the default policy pack and generates a signing key under `.daigo-guard/`. With `--install-claude`, it merges the hook into `.claude/settings.json` without touching existing settings:
+`init` copies the default policy pack and generates a signing key under `.daigo-guard/`.
+
+### From any agent, script, or CI
+
+```sh
+# Direct CLI check (exit 0=allow, 1=deny, 4=needs_confirmation, 2=error)
+daigo-guard check --cmd 'psql -h prod-db.internal -c "UPDATE customers SET tier = '\''gold'\''"' --sign
+daigo-guard check --read .env --json
+daigo-guard check --write .daigo-guard/approvals.json
+
+# Generic JSON hook over stdin (works with any agent wrapper)
+echo '{"command": "git push --force origin main"}' | daigo-guard hook generic --sign --json
+echo '{"tool": "read", "path": ".env"}' | daigo-guard hook generic --json
+```
+
+### Claude Code integration
+
+Pass `--install-claude` to `init` to merge the built-in `PreToolUse` hook into `.claude/settings.json` without touching existing settings:
+
+```sh
+daigo-guard init --install-claude
+```
 
 ```json
 {
@@ -104,23 +127,25 @@ What differs from a plain allow/deny hook:
 
 ### Exit codes and fail-closed behavior
 
-Claude Code blocks a tool call when a PreToolUse hook exits with `2` and feeds stderr back to the agent.
+`check` and `hook generic` mirror `daigo --verdict` exit codes (`0` / `1` / `4` / `2`). `hook claude` follows Claude Code's convention (`0` allow, `2` block with stderr fed back to the agent).
 
-| `daigo` exit | Verdict | Hook exit | Output |
-| --- | --- | --- | --- |
-| `0` | `allow` | `0` | silent (receipt logged to `log.jsonl`) |
-| `1` | `deny` | `2` | decisive rule, evidence, receipt ID on stderr |
-| `4` | `needs_confirmation` | `2` | unconfirmed assumptions and `abduce` questions on stderr |
-| `2`, `3`, other | error | `2` | fail-closed block |
+| `daigo` exit | Verdict | `check` / `hook generic` | `hook claude` | Output |
+| --- | --- | --- | --- | --- |
+| `0` | `allow` | `0` | `0` | silent (or JSON with `--json`; receipt logged to `log.jsonl`) |
+| `1` | `deny` | `1` | `2` | decisive rule, evidence, receipt ID |
+| `4` | `needs_confirmation` | `4` | `2` | unconfirmed assumptions and `abduce` questions |
+| `2`, `3`, other | error | `2` | `2` | fail-closed block |
 
-The hook also fails closed (exit `2`) if stdin JSON or `approvals.json` cannot be parsed, if `daigo` or `.daigo-guard/` is missing, or if `daigo`'s verdict contradicts its exit code.
+All modes fail closed (exit `2`) if stdin JSON or `approvals.json` cannot be parsed, if `daigo` or `.daigo-guard/` is missing, or if `daigo`'s verdict contradicts its exit code.
 
 ## Commands
 
 | Command | Description |
 | --- | --- |
-| `init [--dir .daigo-guard] [--install-claude] [--force]` | Create policy pack, signing keys, and hook config |
-| `hook claude [--dir] [--policy] [--answers] [--sign] [--state]` | Evaluate one PreToolUse JSON event from stdin |
+| `init [--dir .daigo-guard] [--install-claude] [--force]` | Create policy pack, signing keys, and optional Claude Code hook |
+| `check --cmd/--read/--write/--fetch [...] [--sign] [--json]` | Evaluate one command, file access, or URL directly |
+| `hook generic [--dir] [--policy] [--answers] [--sign] [--json]` | Evaluate a generic JSON tool call on stdin |
+| `hook claude [--dir] [--policy] [--answers] [--sign] [--state]` | Evaluate a Claude Code PreToolUse JSON event on stdin |
 | `approve <key>=<value>... [--ttl 15m]` | Record time-limited hole answers or confirmed guesses (`--list`, `--revoke`, `--clear`) |
 | `verify [--state] [--pubkey] [--receipt <file>] [--json]` | Replay saved receipts offline with `--require-signed` |
 | `diff --new <path> [--fail-on-change] [--json]` | Diff policy behavior across `scenarios.json` |
@@ -190,8 +215,8 @@ Note on scope: inspection is purely syntactic on the tool arguments. It cannot s
 ## Tests
 
 ```sh
-cargo test                                  # unit tests (27)
-DAIGO_BIN=/path/to/daigo cargo test         # unit + e2e tests against real daigo (9)
+cargo test                                  # unit tests (28)
+DAIGO_BIN=/path/to/daigo cargo test         # unit + e2e tests against real daigo (10)
 ```
 
 End-to-end tests are skipped when `daigo` is not available. They cover `allow`/`deny`/`needs_confirmation` with `abduce`, assumptions and approval TTLs, `verify` and tamper detection, `diff`, fail-closed error paths, and `demo`.

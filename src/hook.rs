@@ -1,10 +1,13 @@
-//! `daigo-guard hook claude`: a Claude Code PreToolUse hook.
-//! allow -> exit 0 with no output; deny and needs_confirmation -> exit 2 with the reason on
-//! stderr (Claude Code blocks the call and shows it to the agent). Any failure blocks too.
+//! `daigo-guard hook claude`, `daigo-guard hook generic`, and `daigo-guard check`.
+//!
+//! `hook claude` follows Claude Code's PreToolUse convention: allow -> exit 0 with no output;
+//! deny, needs_confirmation, or any error -> exit 2 with the reason on stderr.
+//! `check` and `hook generic` return 0 (allow), 1 (deny), 4 (needs_confirmation), or 2 (error).
 
 use crate::extract::{self, Ctx, Extraction};
 use crate::guard::{self, Approvals, Daigo, Guard, GOAL};
 use anyhow::{bail, Context, Result};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -21,49 +24,143 @@ pub struct Opts {
     pub state: Option<PathBuf>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
+pub struct Call {
+    pub tool: String,
+    pub tool_input: Value,
+    pub cwd: PathBuf,
+    pub source: String,
+    pub session: String,
+}
+
+#[derive(Debug, Serialize)]
 pub struct Decision {
     /// allow, deny, needs_confirmation or error
     pub verdict: String,
-    /// What goes to stderr (empty on allow).
+    /// Human-readable details (empty on allow).
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub receipt_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub receipt_path: Option<PathBuf>,
 }
 
 impl Decision {
-    pub fn exit(&self) -> i32 {
+    /// Claude Code PreToolUse exit code: 0 allow, 2 block.
+    pub fn exit_claude(&self) -> i32 {
         if self.verdict == "allow" {
             0
         } else {
             2
         }
     }
+
+    /// Generic CLI exit code matching `daigo --verdict`: 0 allow, 1 deny, 4 needs_confirmation, 2 error.
+    pub fn exit_generic(&self) -> i32 {
+        match self.verdict.as_str() {
+            "allow" => 0,
+            "deny" => 1,
+            "needs_confirmation" => 4,
+            _ => 2,
+        }
+    }
 }
 
-pub fn claude(opts: &Opts, stdin: &str) -> Decision {
-    decide(opts, stdin).unwrap_or_else(|e| Decision {
+fn fail_closed(e: anyhow::Error) -> Decision {
+    Decision {
         verdict: "error".into(),
         message: format!("daigo-guard: BLOCKED (fail-closed): {e:#}\n"),
         receipt_id: None,
         receipt_path: None,
-    })
+    }
+}
+
+pub fn claude(opts: &Opts, stdin: &str) -> Decision {
+    parse_claude(stdin).and_then(|call| decide_call(opts, &call)).unwrap_or_else(fail_closed)
+}
+
+pub fn generic(opts: &Opts, stdin: &str) -> Decision {
+    parse_generic(stdin).and_then(|call| decide_call(opts, &call)).unwrap_or_else(fail_closed)
+}
+
+pub fn check(opts: &Opts, call: &Call) -> Decision {
+    decide_call(opts, call).unwrap_or_else(fail_closed)
+}
+
+fn normalize_tool_name(name: &str) -> String {
+    match name.to_ascii_lowercase().as_str() {
+        "bash" | "shell" | "sh" | "cmd" | "exec" | "run_command" => "Bash".into(),
+        "read" | "read_file" => "Read".into(),
+        "write" | "write_file" => "Write".into(),
+        "edit" | "edit_file" => "Edit".into(),
+        "multiedit" | "multi_edit" => "MultiEdit".into(),
+        "notebookedit" | "notebook_edit" => "NotebookEdit".into(),
+        "grep" | "search" => "Grep".into(),
+        "webfetch" | "web_fetch" | "fetch" | "http" => "WebFetch".into(),
+        _ => name.to_string(),
+    }
+}
+
+fn parse_claude(stdin: &str) -> Result<Call> {
+    let ev: Value = serde_json::from_str(stdin).context("hook input is not JSON")?;
+    let tool = ev.get("tool_name").and_then(|v| v.as_str()).context("hook input has no tool_name")?.to_string();
+    let tool_input = ev.get("tool_input").cloned().unwrap_or_else(|| json!({}));
+    let cwd = ev.get("cwd").and_then(|v| v.as_str()).map(PathBuf::from).unwrap_or(std::env::current_dir()?);
+    let session = ev.get("session_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let source = if session.is_empty() { "claude-hook".into() } else { format!("claude:{session}") };
+    Ok(Call { tool, tool_input, cwd, source, session })
+}
+
+fn parse_generic(stdin: &str) -> Result<Call> {
+    let ev: Value = serde_json::from_str(stdin).context("hook input is not JSON")?;
+    let cwd = ev.get("cwd").and_then(|v| v.as_str()).map(PathBuf::from).unwrap_or(std::env::current_dir()?);
+    let session = ev.get("session_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let source = ev
+        .get("source")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| if session.is_empty() { "generic-hook".into() } else { format!("hook:{session}") });
+
+    if let Some(raw_tool) = ev.get("tool_name").or_else(|| ev.get("tool")).and_then(|v| v.as_str()) {
+        let tool = normalize_tool_name(raw_tool);
+        let tool_input = ev
+            .get("tool_input")
+            .or_else(|| ev.get("input"))
+            .cloned()
+            .unwrap_or_else(|| {
+                let mut obj = serde_json::Map::new();
+                if let Some(c) = ev.get("command").or_else(|| ev.get("cmd")) {
+                    obj.insert("command".into(), c.clone());
+                }
+                if let Some(p) = ev.get("file_path").or_else(|| ev.get("path")) {
+                    obj.insert("file_path".into(), p.clone());
+                }
+                if let Some(u) = ev.get("url") {
+                    obj.insert("url".into(), u.clone());
+                }
+                Value::Object(obj)
+            });
+        return Ok(Call { tool, tool_input, cwd, source, session });
+    }
+    if let Some(cmd) = ev.get("command").or_else(|| ev.get("cmd")).and_then(|v| v.as_str()) {
+        return Ok(Call { tool: "Bash".into(), tool_input: json!({ "command": cmd }), cwd, source, session });
+    }
+    if let Some(u) = ev.get("url").and_then(|v| v.as_str()) {
+        return Ok(Call { tool: "WebFetch".into(), tool_input: json!({ "url": u }), cwd, source, session });
+    }
+    bail!("hook input needs \"tool\" / \"tool_name\", \"command\", or \"url\"")
 }
 
 struct Run<'a> {
     d: Daigo,
     policy: String,
     input: String,
+    source: String,
     x: &'a Extraction,
 }
 
-fn decide(opts: &Opts, stdin: &str) -> Result<Decision> {
-    let ev: Value = serde_json::from_str(stdin).context("hook input is not JSON")?;
-    let tool = ev.get("tool_name").and_then(|v| v.as_str()).context("hook input has no tool_name")?;
-    let tool_input = ev.get("tool_input").cloned().unwrap_or_else(|| json!({}));
-    let cwd = ev.get("cwd").and_then(|v| v.as_str()).map(PathBuf::from).unwrap_or(std::env::current_dir()?);
-    let session = ev.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
-    let g = Guard::find(opts.dir.as_deref(), Some(&cwd))?;
+fn decide_call(opts: &Opts, call: &Call) -> Result<Decision> {
+    let g = Guard::find(opts.dir.as_deref(), Some(&call.cwd))?;
 
     let at = guard::now();
     let (mut answers, confirmed) = Approvals::load(&g)?.split(at);
@@ -75,7 +172,7 @@ fn decide(opts: &Opts, stdin: &str) -> Result<Decision> {
         }
     }
 
-    let mut ctx = Ctx::new(CALL, cwd);
+    let mut ctx = Ctx::new(CALL, call.cwd.clone());
     ctx.home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
     for k in ["PGHOST", "MYSQL_HOST", "KUBECONFIG", "TF_WORKSPACE"] {
         if let Ok(v) = std::env::var(k) {
@@ -84,20 +181,26 @@ fn decide(opts: &Opts, stdin: &str) -> Result<Decision> {
     }
     ctx.confirmed = confirmed;
     ctx.guard_dir = Some(g.dir.clone());
-    let x = extract::extract(tool, &tool_input, &ctx);
+    let x = extract::extract(&call.tool, &call.tool_input, &ctx);
 
     let input = json!({
         "facts": x.facts,
         "assumptions": x.assumptions.iter().map(|a| &a.atom).collect::<Vec<_>>(),
         "answers": answers,
-        "source": if session.is_empty() { "claude-hook".to_string() } else { format!("claude:{session}") },
+        "source": call.source,
     });
     let policy = match &opts.policy {
         Some(p) => guard::absolute(p),
         None => g.policy(),
     };
     let state = opts.state.as_deref().map(guard::absolute).unwrap_or_else(|| g.state());
-    let r = Run { d: Daigo::new(&g.dir)?, policy: policy.to_string_lossy().into_owned(), input: input.to_string(), x: &x };
+    let r = Run {
+        d: Daigo::new(&g.dir)?,
+        policy: policy.to_string_lossy().into_owned(),
+        input: input.to_string(),
+        source: call.source.clone(),
+        x: &x,
+    };
 
     let mut args: Vec<String> = vec!["infer".into(), GOAL.into(), r.policy.clone(), "--input-json".into(), "-".into(), "--verdict".into(), "--json".into(), "--receipt".into(), "--state".into(), state.to_string_lossy().into_owned()];
     if opts.sign {
@@ -141,8 +244,8 @@ fn decide(opts: &Opts, stdin: &str) -> Result<Decision> {
     }
     log(&g, json!({
         "time": guard::rfc3339(at),
-        "session": session,
-        "tool": tool,
+        "session": call.session,
+        "tool": call.tool,
         "summary": x.summary,
         "verdict": verdict,
         "rule": rule,
@@ -175,11 +278,11 @@ struct Rule {
 }
 
 /// The first rule in the proof that is not the entry module's own aggregation.
-fn decisive(node: &Value, entry: &str) -> Option<Rule> {
+fn decisive(node: &Value, entry: &str, source: &str) -> Option<Rule> {
     let id = node.get("id").and_then(|v| v.as_str()).unwrap_or("");
     if node.get("by").and_then(|v| v.as_str()) == Some("rule") && !id.starts_with(&format!("{entry}.")) {
         let mut evidence = vec![];
-        leaves(node, &mut evidence);
+        leaves(node, source, &mut evidence);
         let src = node.get("src").map(|s| format!("{} {}", s.get("source_id").and_then(|v| v.as_str()).unwrap_or(""), s.get("location").and_then(|v| v.as_str()).unwrap_or("")).trim().to_string()).unwrap_or_default();
         let unless = node.get("unless_absent").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|u| u.as_str()).map(leading_atom).collect()).unwrap_or_default();
         return Some(Rule {
@@ -191,19 +294,22 @@ fn decisive(node: &Value, entry: &str) -> Option<Rule> {
             evidence,
         });
     }
-    node.get("children").and_then(|c| c.as_array())?.iter().find_map(|c| decisive(c, entry))
+    node.get("children").and_then(|c| c.as_array())?.iter().find_map(|c| decisive(c, entry, source))
 }
 
-fn leaves(node: &Value, out: &mut Vec<String>) {
+fn leaves(node: &Value, source: &str, out: &mut Vec<String>) {
     let by = node.get("by").and_then(|v| v.as_str()).unwrap_or("");
     let atom = node.get("atom").and_then(|v| v.as_str()).unwrap_or("");
     let kids = node.get("children").and_then(|c| c.as_array()).filter(|c| !c.is_empty());
     match kids {
-        Some(ks) if by != "fact" && by != "external" => ks.iter().for_each(|k| leaves(k, out)),
+        Some(ks) if by != "fact" && by != "external" => ks.iter().for_each(|k| leaves(k, source, out)),
         // policy constants without a source say nothing about this call
         _ if by == "fact" && node.get("src").is_none() => {}
         _ => {
-            let from_input = node.pointer("/src/source_id").and_then(|v| v.as_str()).map_or(false, |s| s.starts_with("claude"));
+            let from_input = node
+                .pointer("/src/source_id")
+                .and_then(|v| v.as_str())
+                .map_or(false, |s| s == source || s.starts_with("claude") || s.starts_with("hook") || s == "cli");
             let tag = match by {
                 "external" => "  [external]",
                 "assume" => "  [assumption]",
@@ -272,7 +378,7 @@ fn explain_deny(r: &Run, res: &Value, msg: &mut String) -> Option<String> {
         let Ok(o) = r.d.json(&["infer", &goal, &r.policy, "--input-json", "-", "--json"], Some(&r.input), &[0, 1, 4]) else { continue };
         let res = o.result().cloned().unwrap_or_default();
         let rows: Vec<&Value> = res.get("rows").and_then(|v| v.as_array()).map(|a| a.iter().filter(|x| x.get("truth").and_then(|t| t.as_str()) == Some("true")).collect()).unwrap_or_default();
-        let rules: Vec<Rule> = rows.iter().filter_map(|row| row.get("proof").and_then(|p| decisive(p, &entry))).collect();
+        let rules: Vec<Rule> = rows.iter().filter_map(|row| row.get("proof").and_then(|p| decisive(p, &entry, &r.source))).collect();
         if rules.is_empty() {
             continue;
         }
@@ -377,7 +483,7 @@ mod tests {
                 ]
             }]
         });
-        let r = decisive(&proof, "guard.policy").unwrap();
+        let r = decisive(&proof, "guard.policy", "claude:s1").unwrap();
         assert_eq!(r.id, "guard.prod.r_batch_freeze");
         assert!(r.sealed);
         assert_eq!(r.src, "guard-policy.md P1");
@@ -410,9 +516,9 @@ mod tests {
     #[test]
     fn bad_input_blocks() {
         let d = claude(&Opts::default(), "not json");
-        assert_eq!((d.verdict.as_str(), d.exit()), ("error", 2));
+        assert_eq!((d.verdict.as_str(), d.exit_claude()), ("error", 2));
         assert!(d.message.contains("fail-closed"));
         let d = claude(&Opts { dir: Some("/nonexistent/guard".into()), ..Default::default() }, r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#);
-        assert_eq!(d.exit(), 2);
+        assert_eq!(d.exit_claude(), 2);
     }
 }

@@ -5,9 +5,11 @@
 [![CI](https://github.com/tomohir0m/daigo-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/tomohir0m/daigo-guard/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-[daigo-engine](https://github.com/tomohir0m/daigo-engine) をバックエンドに使う、Claude Code 向けの `PreToolUse` フックです。
+[daigo-engine](https://github.com/tomohir0m/daigo-engine) をバックエンドに使う、AI エージェント・シェルスクリプト・CI 向けの実行前ガードです。
 
-正規表現のブラックリストや単純な許可／拒否ではなく、`.daigo` で書いたルールに基づいて各ツール呼び出しを判定します。結果は `allow`・`deny`・`needs_confirmation` のいずれかになり、根拠となったルールや不足している確認項目、ed25519 署名つきの Receipt を残します。
+正規表現のブラックリストや単純な許可／拒否ではなく、`.daigo` で書いたルールに基づいてコマンドやファイル操作、URL アクセスを判定します。結果は `allow`・`deny`・`needs_confirmation` のいずれかになり、根拠となったルール、先に確認すべき最小限の質問、ed25519 署名つきの Receipt を残します。
+
+任意のツールやスクリプトから 1 行で呼べる `daigo-guard check`、汎用 JSON を受ける `daigo-guard hook generic`、Claude Code の `PreToolUse` に対応する `daigo-guard hook claude` を備えています。
 
 ## セットアップ
 
@@ -18,10 +20,31 @@ cargo install --git https://github.com/tomohir0m/daigo-engine
 cargo install --git https://github.com/tomohir0m/daigo-guard
 
 cd your-project
-daigo-guard init --install-claude
+daigo-guard init
 ```
 
-`init` を実行すると、`.daigo-guard/` にプリセットのルールパックと署名用の鍵が作られます。`--install-claude` を付けると、既存の設定を残したまま `.claude/settings.json` にフックを追記します。
+`init` を実行すると、`.daigo-guard/` にプリセットのルールパックと署名用の鍵が作られます。
+
+### 任意の AI エージェント・スクリプト・CI から使う
+
+```sh
+# コマンドやファイル操作を直接判定（終了コード: 0=許可, 1=拒否, 4=要確認, 2=エラー）
+daigo-guard check --cmd 'psql -h prod-db.internal -c "UPDATE customers SET tier = '\''gold'\''"' --sign
+daigo-guard check --read .env --json
+daigo-guard check --write .daigo-guard/approvals.json
+
+# 汎用 JSON フック（任意のハーネス・エージェントから標準入力で渡す）
+echo '{"command": "git push --force origin main"}' | daigo-guard hook generic --sign --json
+echo '{"tool": "read", "path": ".env"}' | daigo-guard hook generic --json
+```
+
+### Claude Code と連携する
+
+`init --install-claude` を実行すると、既存の設定を残したまま `.claude/settings.json` に `PreToolUse` フックを追記します。
+
+```sh
+daigo-guard init --install-claude
+```
 
 ```json
 {
@@ -104,14 +127,14 @@ daigo infer 'allow("tool_call")' policy --input-json - --verdict --json --receip
 
 ### 終了コードとフェイルクローズ
 
-Claude Code はフックが終了コード `2` を返すとツール実行を止め、標準エラーの内容をエージェントに渡します。
+`check` と `hook generic` は `daigo --verdict` と同じ終了コード（`0` / `1` / `4` / `2`）を返します。`hook claude` は Claude Code の規約に合わせて終了コード `2` で実行を止め、標準エラーの内容をエージェントに渡します。
 
-| `daigo` 終了コード | 判定 | フック終了コード | 挙動 |
-| --- | --- | --- | --- |
-| `0` | `allow` | `0` | 出力なし（`log.jsonl` に Receipt ID を記録） |
-| `1` | `deny` | `2` | 根拠ルール・理由・Receipt ID を stderr へ出力 |
-| `4` | `needs_confirmation` | `2` | 未確認の仮定と `abduce` の質問を stderr へ出力 |
-| `2` / `3` / その他 | エラー | `2` | 安全側でブロック（fail-closed） |
+| `daigo` 終了コード | 判定 | `check` / `hook generic` | `hook claude` | 挙動 |
+| --- | --- | --- | --- | --- |
+| `0` | `allow` | `0` | `0` | 出力なし（`--json` 時は JSON 出力、`log.jsonl` に記録） |
+| `1` | `deny` | `1` | `2` | 根拠ルール・理由・Receipt ID を出力 |
+| `4` | `needs_confirmation` | `4` | `2` | 未確認の仮定と `abduce` の質問を出力 |
+| `2` / `3` / その他 | エラー | `2` | `2` | 安全側でブロック（fail-closed） |
 
 標準入力や `approvals.json` の読み込み失敗、`daigo` や `.daigo-guard/` の欠落、終了コードと JSON 判定の不一致が起きた場合もすべて終了コード `2` で止めます。
 
@@ -119,8 +142,10 @@ Claude Code はフックが終了コード `2` を返すとツール実行を止
 
 | コマンド | 用途 |
 | --- | --- |
-| `init [--dir .daigo-guard] [--install-claude] [--force]` | ルールパック・署名鍵・フック設定の生成 |
-| `hook claude [--dir] [--policy] [--answers] [--sign] [--state]` | 標準入力の PreToolUse JSON を 1 件判定 |
+| `init [--dir .daigo-guard] [--install-claude] [--force]` | ルールパック・署名鍵・任意の Claude Code フック設定を生成 |
+| `check --cmd/--read/--write/--fetch [...] [--sign] [--json]` | コマンド・ファイル操作・URL を直接 1 件判定 |
+| `hook generic [--dir] [--policy] [--answers] [--sign] [--json]` | 標準入力の汎用 JSON から 1 件判定 |
+| `hook claude [--dir] [--policy] [--answers] [--sign] [--state]` | 標準入力の Claude Code PreToolUse JSON から 1 件判定 |
 | `approve <key>=<value>... [--ttl 15m]` | hole 回答や推測の確認を期限つき登録（`--list`, `--revoke`, `--clear`） |
 | `verify [--state] [--pubkey] [--receipt <file>] [--json]` | 保存済み Receipt を署名検証つきでオフライン再生 |
 | `diff --new <path> [--fail-on-change] [--json]` | ルール改定前後の `scenarios.json` の判定差分を表示 |
@@ -190,8 +215,8 @@ Claude Code はフックが終了コード `2` を返すとツール実行を止
 ## テスト
 
 ```sh
-cargo test                                  # 単体テスト（27 件）
-DAIGO_BIN=/path/to/daigo cargo test         # 本物の daigo を使う E2E テスト込み（+9 件）
+cargo test                                  # 単体テスト（28 件）
+DAIGO_BIN=/path/to/daigo cargo test         # 本物の daigo を使う E2E テスト込み（+10 件）
 ```
 
 `daigo` が見つからない場合、E2E テストは自動スキップされます。E2E では `allow` / `deny` / `abduce` つき `needs_confirmation`、仮定と承認の TTL、`verify` と改ざん検知、`diff`、各種 fail-closed、および `demo` を検証しています。

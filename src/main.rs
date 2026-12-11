@@ -21,11 +21,12 @@ struct Cli {
 #[derive(Clone, Copy, ValueEnum)]
 enum Agent {
     Claude,
+    Generic,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Write the preset policy pack and a signing key, and print the hook settings
+    /// Write the preset policy pack and a signing key, and print integration settings
     Init {
         #[arg(long, default_value = guard::DIR_NAME)]
         dir: PathBuf,
@@ -35,6 +36,43 @@ enum Cmd {
         /// Overwrite preset files that already exist (the key is kept)
         #[arg(long)]
         force: bool,
+    },
+    /// Evaluate a single shell command, file access, or URL directly from any agent or script
+    Check {
+        /// Shell command to evaluate
+        #[arg(long, conflicts_with_all = ["read", "write", "fetch"])]
+        cmd: Option<String>,
+        /// File path being read
+        #[arg(long, conflicts_with_all = ["cmd", "write", "fetch"])]
+        read: Option<PathBuf>,
+        /// File path being written
+        #[arg(long, conflicts_with_all = ["cmd", "read", "fetch"])]
+        write: Option<PathBuf>,
+        /// URL being fetched
+        #[arg(long, conflicts_with_all = ["cmd", "read", "write"])]
+        fetch: Option<String>,
+        /// Working directory for path resolution (default: current directory)
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Source label recorded in receipts (default: cli)
+        #[arg(long, default_value = "cli")]
+        source: String,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Policy file or folder instead of <dir>/policy
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        /// JSON object of hole answers
+        #[arg(long)]
+        answers: Option<PathBuf>,
+        /// Sign receipts with <dir>/guard.hex
+        #[arg(long)]
+        sign: bool,
+        #[arg(long)]
+        state: Option<PathBuf>,
+        /// Print decision as JSON to stdout
+        #[arg(long)]
+        json: bool,
     },
     /// Decide one tool call (reads the hook JSON on stdin)
     Hook {
@@ -52,6 +90,9 @@ enum Cmd {
         sign: bool,
         #[arg(long)]
         state: Option<PathBuf>,
+        /// Print decision as JSON to stdout (generic agent only)
+        #[arg(long)]
+        json: bool,
     },
     /// Approve hole answers (oncall_ok=true) or confirm guesses (env:db7=dev) for a while
     Approve {
@@ -100,10 +141,57 @@ enum Cmd {
     },
 }
 
+fn emit_generic(d: &hook::Decision, as_json: bool) -> i32 {
+    let code = d.exit_generic();
+    if as_json {
+        let out = serde_json::json!({
+            "verdict": d.verdict,
+            "exit_code": code,
+            "receipt_id": d.receipt_id,
+            "receipt_path": d.receipt_path,
+            "message": d.message,
+        });
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+    } else if !d.message.is_empty() {
+        eprint!("{}", d.message);
+    }
+    code
+}
+
 fn main() {
     let cli = Cli::parse();
     let code = match cli.cmd {
-        Cmd::Hook { agent: Agent::Claude, dir, policy, answers, sign, state } => {
+        Cmd::Check { cmd, read, write, fetch, cwd, source, dir, policy, answers, sign, state, json } => {
+            let cwd = cwd.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let call = if let Some(c) = cmd {
+                Some(hook::Call { tool: "Bash".into(), tool_input: serde_json::json!({ "command": c }), cwd, source, session: String::new() })
+            } else if let Some(p) = read {
+                Some(hook::Call { tool: "Read".into(), tool_input: serde_json::json!({ "file_path": p }), cwd, source, session: String::new() })
+            } else if let Some(p) = write {
+                Some(hook::Call { tool: "Write".into(), tool_input: serde_json::json!({ "file_path": p }), cwd, source, session: String::new() })
+            } else if let Some(u) = fetch {
+                Some(hook::Call { tool: "WebFetch".into(), tool_input: serde_json::json!({ "url": u }), cwd, source, session: String::new() })
+            } else {
+                None
+            };
+            match call {
+                Some(call) => {
+                    let opts = hook::Opts { dir, policy, answers, sign, state };
+                    let d = hook::check(&opts, &call);
+                    emit_generic(&d, json)
+                }
+                None => {
+                    let d = hook::Decision {
+                        verdict: "error".into(),
+                        message: "daigo-guard: pass one of --cmd, --read, --write, or --fetch\n".into(),
+                        receipt_id: None,
+                        receipt_path: None,
+                    };
+                    emit_generic(&d, json)
+                }
+            }
+        }
+        Cmd::Hook { agent: Agent::Claude, dir, policy, answers, sign, state, .. } => {
             let mut input = String::new();
             let opts = hook::Opts { dir, policy, answers, sign, state };
             let d = match std::io::stdin().read_to_string(&mut input) {
@@ -111,7 +199,16 @@ fn main() {
                 Err(e) => hook::claude(&opts, &format!("unreadable stdin: {e}")),
             };
             eprint!("{}", d.message);
-            d.exit()
+            d.exit_claude()
+        }
+        Cmd::Hook { agent: Agent::Generic, dir, policy, answers, sign, state, json } => {
+            let mut input = String::new();
+            let opts = hook::Opts { dir, policy, answers, sign, state };
+            let d = match std::io::stdin().read_to_string(&mut input) {
+                Ok(_) => hook::generic(&opts, &input),
+                Err(e) => hook::generic(&opts, &format!("unreadable stdin: {e}")),
+            };
+            emit_generic(&d, json)
         }
         cmd => run(cmd).unwrap_or_else(|e| {
             eprintln!("daigo-guard: error: {e:#}");
@@ -128,6 +225,6 @@ fn run(cmd: Cmd) -> anyhow::Result<i32> {
         Cmd::Verify { dir, state, pubkey, receipt, json } => cmds::verify(&Guard::find(dir.as_deref(), None)?, &cmds::VerifyOpts { state, pubkey, receipts: receipt, json }),
         Cmd::Diff { new, dir, fail_on_change, json } => cmds::diff(&Guard::find(dir.as_deref(), None)?, &new, fail_on_change, json),
         Cmd::Demo { keep } => demo::run(keep),
-        Cmd::Hook { .. } => unreachable!(),
+        Cmd::Hook { .. } | Cmd::Check { .. } => unreachable!(),
     }
 }

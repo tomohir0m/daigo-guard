@@ -299,3 +299,48 @@ fn demo_runs() {
         assert!(out.contains(s), "{s} not in:\n{out}");
     }
 }
+
+#[test]
+fn check_and_generic_hook() {
+    let Some(e) = Env::new("generic") else { return };
+    // allow -> 0
+    let o = e.run(&["check", "--cmd", "git status", "--sign", "--json"], None);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let j: Value = serde_json::from_str(&text(&o.stdout)).unwrap();
+    assert_eq!(j["verdict"], "allow");
+    assert_eq!(j["exit_code"], 0);
+    assert!(j["receipt_id"].as_str().unwrap().starts_with("rcpt_"));
+
+    // deny (sealed) -> 1
+    let o = e.run(&["check", "--cmd", "git push --force origin main", "--sign", "--json"], None);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
+    let j: Value = serde_json::from_str(&text(&o.stdout)).unwrap();
+    assert_eq!(j["verdict"], "deny");
+    assert!(j["message"].as_str().unwrap().contains("guard.git.r_no_force_protected"));
+
+    // needs_confirmation -> 4
+    let o = e.run(&["check", "--cmd", PROD_UPDATE, "--sign"], None);
+    assert_eq!(o.status.code(), Some(4), "{}", text(&o.stderr));
+    assert!(text(&o.stderr).contains("NEEDS CONFIRMATION") && text(&o.stderr).contains("?oncall_ok"));
+
+    // file read & write checks
+    let o = e.run(&["check", "--read", ".env"], None);
+    assert_eq!(o.status.code(), Some(4), "{}", text(&o.stderr));
+    let o = e.run(&["check", "--write", e.dir().join("approvals.json").to_str().unwrap()], None);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
+
+    // hook generic accepts flat JSON as well as tool_name/tool_input JSON
+    let flat = json!({ "command": "git push --force origin main", "cwd": e.root, "source": "custom-agent" }).to_string();
+    let o = e.run(&["hook", "generic", "--sign", "--json"], Some(&flat));
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
+    let j: Value = serde_json::from_str(&text(&o.stdout)).unwrap();
+    assert_eq!(j["verdict"], "deny");
+    assert!(j["message"].as_str().unwrap().contains("[this call]"));
+
+    let o = e.run(&["hook", "generic", "--json"], Some(r#"{"tool":"read","path":"src/main.rs"}"#));
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+
+    // missing flag -> fail-closed 2
+    let o = e.run(&["check"], None);
+    assert_eq!(o.status.code(), Some(2));
+}
