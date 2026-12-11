@@ -2,9 +2,26 @@ English | [日本語](README.ja.md)
 
 # daigo-guard
 
-A Claude Code `PreToolUse` hook that decides each tool call with [daigo](https://github.com/tomohir0m/daigo-engine), a deterministic rule engine. It allows, denies, or asks for confirmation, and records each decision as a signed, replayable receipt.
+[![CI](https://github.com/tomohir0m/daigo-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/tomohir0m/daigo-guard/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-`.claude/settings.json`:
+PreToolUse hook for Claude Code backed by [daigo-engine](https://github.com/tomohir0m/daigo-engine).
+
+Instead of regex blocklists or binary allow/deny rules, each tool call is evaluated against a `.daigo` policy. Decisions come back as `allow`, `deny`, or `needs_confirmation`, along with the decisive rule, any missing inputs that still matter, and an ed25519-signed receipt.
+
+## Quick start
+
+Requires `daigo` from [daigo-engine](https://github.com/tomohir0m/daigo-engine) on `PATH` (or via `DAIGO_BIN`).
+
+```sh
+cargo install --git https://github.com/tomohir0m/daigo-engine
+cargo install --git https://github.com/tomohir0m/daigo-guard
+
+cd your-project
+daigo-guard init --install-claude
+```
+
+`init` copies the default policy pack and generates a signing key under `.daigo-guard/`. With `--install-claude`, it merges the hook into `.claude/settings.json` without touching existing settings:
 
 ```json
 {
@@ -19,7 +36,9 @@ A Claude Code `PreToolUse` hook that decides each tool call with [daigo](https:/
 }
 ```
 
-`daigo-guard demo` runs four scenarios against the real `daigo` in a scratch directory:
+## Demo
+
+`daigo-guard demo` runs four scenarios against `daigo` in a temporary directory:
 
 ```text
 $ daigo-guard demo
@@ -67,137 +86,115 @@ FAIL  tampered  SIGNATURE INVALID
 Demo finished: all four scenarios behaved as expected.
 ```
 
-## What it does
+## How it works
 
-1. **Sealed rules are hard stops.** A `sealed` rule only accepts exceptions backed by evidence at its own authority level or higher. Team runbook rules and time-limited approvals cannot lift it. `daigo audit` reports a lower rule that tries to.
-2. **Minimal questions.** When the decision depends on unanswered inputs (holes), the hook runs `daigo abduce` and lists only the questions that can change the outcome, in the order with the lowest worst-case cost.
-3. **Guesses stay assumptions.** What the hook guesses, such as a host's environment from its name, is sent as an assumption, not a fact. A decision that holds only because of a guess becomes `needs_confirmation` until someone confirms it (`approve env:<target>=<env>`).
-4. **Signed receipts.** Every decision is stored as an ed25519-signed Decision Receipt with a snapshot of the policy and input. `daigo-guard verify` replays them offline and reports any signature or content change.
-
-## Install
-
-Requires `daigo` from [daigo-engine](https://github.com/tomohir0m/daigo-engine) on `PATH`, or its path in `DAIGO_BIN`.
+The hook parses the incoming PreToolUse JSON into `guard.core` facts and assumptions, then invokes:
 
 ```sh
-cargo install --git https://github.com/tomohir0m/daigo-engine
-cargo install --git https://github.com/tomohir0m/daigo-guard
-cd your-project
-daigo-guard init --install-claude
+daigo infer 'allow("tool_call")' policy --input-json - --verdict --json --receipt [--sign guard.hex]
 ```
 
-`init` writes the preset pack and a signing key to `.daigo-guard/`. With `--install-claude` it adds the hook to `.claude/settings.json` and keeps the rest of that file. Without it, it prints the snippet above.
+What differs from a plain allow/deny hook:
+
+- Sealed rules: a `sealed` rule ignores exceptions from lower authority levels (`team_rule` or temporary approvals). Lower-level overrides are also flagged by `daigo audit`.
+- Minimal questions: when a call returns `needs_confirmation` because of unanswered holes, the hook calls `daigo abduce` and prints only the questions that affect the outcome, ordered for lowest worst-case cost.
+- Explicit guesses: heuristics (such as guessing a host's environment from its name) are sent as unconfirmed assumptions rather than facts. If an `allow` depends on a guess, it turns into `needs_confirmation` until confirmed via `approve env:<target>=<env>`.
+- Signed audit trail: each decision produces an ed25519-signed Decision Receipt with policy and input snapshots, verified offline with `daigo-guard verify`.
+- Self-protection: `guard.integrity` blocks tool calls from running `daigo-guard approve` or `init`, writing under `.daigo-guard/`, or editing `.claude/settings*.json`. Approvals only come from the user's own terminal.
+
+### Exit codes and fail-closed behavior
+
+Claude Code blocks a tool call when a PreToolUse hook exits with `2` and feeds stderr back to the agent.
+
+| `daigo` exit | Verdict | Hook exit | Output |
+| --- | --- | --- | --- |
+| `0` | `allow` | `0` | silent (receipt logged to `log.jsonl`) |
+| `1` | `deny` | `2` | decisive rule, evidence, receipt ID on stderr |
+| `4` | `needs_confirmation` | `2` | unconfirmed assumptions and `abduce` questions on stderr |
+| `2`, `3`, other | error | `2` | fail-closed block |
+
+The hook also fails closed (exit `2`) if stdin JSON or `approvals.json` cannot be parsed, if `daigo` or `.daigo-guard/` is missing, or if `daigo`'s verdict contradicts its exit code.
 
 ## Commands
 
-| Command | Purpose |
+| Command | Description |
 | --- | --- |
-| `init [--dir .daigo-guard] [--install-claude] [--force]` | Write the preset pack, `guard.hex` / `guard.hex.pub`, and the hook settings |
-| `hook claude [--dir] [--policy] [--answers] [--sign] [--state]` | Decide one tool call from the PreToolUse JSON on stdin |
-| `approve <key>=<value>... [--ttl 15m]` | Answer holes or confirm guesses for a limited time; `--list`, `--revoke <key>`, `--clear` |
-| `verify [--state] [--pubkey] [--receipt <file>] [--json]` | Replay every receipt with `daigo replay --pubkey --require-signed` |
-| `diff --new <file or folder> [--fail-on-change] [--json]` | Show how the scenarios in `scenarios.json` change under a new policy |
-| `demo [--keep]` | The four scenarios above |
+| `init [--dir .daigo-guard] [--install-claude] [--force]` | Create policy pack, signing keys, and hook config |
+| `hook claude [--dir] [--policy] [--answers] [--sign] [--state]` | Evaluate one PreToolUse JSON event from stdin |
+| `approve <key>=<value>... [--ttl 15m]` | Record time-limited hole answers or confirmed guesses (`--list`, `--revoke`, `--clear`) |
+| `verify [--state] [--pubkey] [--receipt <file>] [--json]` | Replay saved receipts offline with `--require-signed` |
+| `diff --new <path> [--fail-on-change] [--json]` | Diff policy behavior across `scenarios.json` |
+| `demo [--keep]` | Run the four scenarios above |
 
-## Hook behavior
-
-The hook turns the tool call into `guard.core` facts and assumptions. It then runs `daigo infer 'allow("tool_call")' policy --input-json - --verdict --json --receipt [--sign guard.hex]` with `.daigo-guard/` as the working directory.
-
-| daigo exit | Verdict | Hook |
-| --- | --- | --- |
-| 0 | allow | exit 0, no output; the receipt ID goes to `log.jsonl` |
-| 1 | deny | exit 2; stderr names the rule, whether it is sealed, the evidence, and the receipt ID |
-| 4 | needs_confirmation | exit 2; stderr lists unconfirmed assumptions and the questions from `daigo abduce` |
-| 2, 3, other | input or runtime error | exit 2 (fail-closed) |
-
-The hook also blocks (exit 2) when:
-
-- the stdin JSON or `approvals.json` cannot be read;
-- `daigo` or the guard directory is missing;
-- daigo's output does not match its exit code.
-
-Claude Code blocks the call on exit 2 and shows stderr to the agent.
-
-Approvals are written only from the user's terminal. The `guard.integrity` module seals the guard itself. Inside a tool call, these are denied:
-
-- `daigo-guard approve` and `daigo-guard init`;
-- writes under `.daigo-guard/`;
-- edits to `.claude/settings*.json`.
-
-## Policy pack
+## Default policy pack
 
 ```text
 .daigo-guard/
   policy/
-    core.daigo        vocabulary: call, act, touches, target, target_env, table, dest, branch
+    core.daigo        predicates: call, act, touches, target, target_env, table, dest, branch
     policy.daigo      allow(C) when call(C, _), cleared(C) unless block(C) unless deny(C)
-    prod.daigo        databases and infrastructure
+    prod.daigo        database and infrastructure changes
     git.daigo         force push, direct push to main, discarding work
     secrets.daigo     .env, *.pem, *.key, ~/.ssh/*, credentials*
-    net.daigo         outbound data to untrusted hosts
+    net.daigo         outbound traffic to untrusted hosts
     fs.daigo          recursive deletion
-    integrity.daigo   the guard's own files and settings
-    inventory.daigo   environment of known hosts, clusters and workspaces (edit this)
-  context/batches.json  tables a batch job is writing, read through an external predicate
-  scenarios.json      representative tool calls for `diff`
-  guard.hex, guard.hex.pub, approvals.json, log.jsonl, state/   (ignored by the generated .gitignore, except the public key)
+    integrity.daigo   guard files and hook config
+    inventory.daigo   known hosts, clusters, and workspaces (edit to match your setup)
+  context/batches.json  tables currently written by batch jobs (external predicate)
+  scenarios.json        representative calls used by `diff`
+  guard.hex, guard.hex.pub, approvals.json, log.jsonl, state/
 ```
 
-Sealed rules:
+Generated `.gitignore` inside `.daigo-guard/` ignores the secret key and runtime files while keeping the policy and public key trackable.
+
+### Sealed rules
 
 | Rule | Authority | Exception |
 | --- | --- | --- |
-| `guard.secrets.r_no_secret_egress`: a secret file read and data sent in the same call | statutory | none |
-| `guard.prod.r_batch_freeze`: write to a table listed in `batch_running` | corporate_policy | `lift_order(T)` facts at corporate_policy |
-| `guard.prod.r_no_prod_destroy`: `DROP` / `TRUNCATE`, `terraform destroy`, `kubectl delete` in production | corporate_policy | none |
-| `guard.git.r_no_force_protected`: force push or delete of main or master | corporate_policy | none |
-| `guard.integrity.r_no_guard_change` | statutory | none |
+| `guard.secrets.r_no_secret_egress` | `statutory` | none |
+| `guard.integrity.r_no_guard_change` | `statutory` | none |
+| `guard.prod.r_batch_freeze` | `corporate_policy` | `lift_order(T)` at `corporate_policy` |
+| `guard.prod.r_no_prod_destroy` | `corporate_policy` | none |
+| `guard.git.r_no_force_protected` | `corporate_policy` | none |
 
-Rules that approvals can lift (team_rule exceptions):
+`r_no_secret_egress` blocks calls that read a secret file and send data out in the same command. `r_no_prod_destroy` covers `DROP`/`TRUNCATE`, `terraform destroy`, and `kubectl delete` in production. `r_no_force_protected` covers force-pushing or deleting `main`/`master`.
 
-| Rule | Holes that can lift it |
+### Approvable rules (`team_rule`)
+
+| Target | Required holes |
 | --- | --- |
-| Production change | `?change_rows <= 100` and `?oncall_ok`, or `?has_incident` and `?oncall_ok` |
+| Production change | `(?change_rows <= 100 or ?has_incident)` and `?oncall_ok` |
 | Secret file access | `?secret_access_ok` |
-| Data to an untrusted host | `?egress_ok` |
-| Force push of other branches | `?force_push_ok` |
-| Direct push to main | `?direct_push_ok` |
-| `reset --hard`, `clean -f` and the like | `?discard_ok` |
+| Untrusted outbound host | `?egress_ok` |
+| Force push (non-protected branch) | `?force_push_ok` |
+| Direct push to `main` | `?direct_push_ok` |
+| `git reset --hard` / `clean -f` | `?discard_ok` |
 | `rm -r` | `?delete_ok` |
 
-A change counts as production when any target is production, when any target's environment is unknown, or when there is no target. `inventory.daigo` states environments as facts. Names that contain `prod`, `stg`, `dev` and the like are guessed and sent as assumptions.
+Changes are treated as production when any target is production, any target's environment is unknown, or no target is specified. Known hosts in `inventory.daigo` are facts; names containing `prod`, `stg`, `dev`, etc. are emitted as assumptions.
 
-## What the hook recognizes
+## Command and tool inspection
 
-| Tool | Recognized |
-| --- | --- |
-| Bash | The command is tokenized like a POSIX shell: pipes, `&&`, `;`, quotes, heredocs, `$(...)`, `sh -c`, `ssh host cmd`, and wrappers such as `sudo`, `env`, `timeout` and `xargs`. |
-| | `git push` (force, `+ref`, `:ref`, `--delete`, `--mirror`), `reset --hard`, `clean -f`, `checkout --`, `restore`, `branch -D`, `stash drop` |
-| | `psql`, `mysql`, `mariadb`: SQL from `-c` / `-e`, heredocs, pipes and `-f` files. Tables of UPDATE, DELETE, INSERT, TRUNCATE, DROP and ALTER. Host from `-h`, URIs, `PGHOST`. No visible SQL counts as a write. |
-| | `kubectl`, `helm`: context from `--context` or the kubeconfig. `terraform` / `tofu`: workspace and `-chdir`. |
-| | `curl`, `wget`, `scp`, `rsync`, `nc`, `aws s3 cp`, `gsutil cp`: sending vs fetching, and the destination host |
-| | `rm -r` (except `node_modules`, `target`, `dist` and similar), `find -delete` |
-| Read, Grep | file reads and secret paths |
-| Write, Edit, MultiEdit, NotebookEdit | file writes, secret paths, guard files |
-| WebFetch | destination host |
+- `Bash`: tokenized as a POSIX shell (pipes, `&&`, `;`, quotes, heredocs, `$(...)`, `sh -c`, `ssh host cmd`, and wrappers like `sudo`, `env`, `timeout`, `xargs`).
+  - `git`: `push` (`--force`, `+ref`, `:ref`, `--delete`, `--mirror`), `reset --hard`, `clean -f`, `checkout --`, `restore`, `branch -D`, `stash drop`.
+  - `psql` / `mysql` / `mariadb`: SQL from `-c`/`-e`, heredocs, pipes, and `-f`; extracts target tables for `UPDATE`, `DELETE`, `INSERT`, `TRUNCATE`, `DROP`, `ALTER`, and hosts from `-h`, URIs, or `PGHOST`. Missing SQL is treated as a write.
+  - `kubectl` / `helm`: `--context` or kubeconfig context. `terraform` / `tofu`: workspace and `-chdir`.
+  - `curl` / `wget` / `scp` / `rsync` / `nc` / `aws s3 cp` / `gsutil cp`: upload vs download and destination host.
+  - `rm -r` (ignoring build dirs like `node_modules`, `target`, `dist`) and `find -delete`.
+- `Read`, `Grep`: file reads and secret path detection.
+- `Write`, `Edit`, `MultiEdit`, `NotebookEdit`: file writes, secret paths, and guard files.
+- `WebFetch`: destination host.
 
-The extractor reads command text. It does not see what a script or program does internally, such as `python migrate.py`. Policy rules cover only what it recognizes.
+Note on scope: inspection is purely syntactic on the tool arguments. It cannot see inside opaque scripts such as `python migrate.py`, so rules only cover actions visible at the tool-call boundary.
 
-## Development
+## Tests
 
 ```sh
-cargo test                                  # unit tests
-DAIGO_BIN=/path/to/daigo cargo test         # plus end-to-end tests with the real daigo
+cargo test                                  # unit tests (27)
+DAIGO_BIN=/path/to/daigo cargo test         # unit + e2e tests against real daigo (9)
 ```
 
-The end-to-end tests cover:
-
-- allow, deny with sealed rules, and needs_confirmation with abduce;
-- assumptions, approvals and their expiry;
-- verify and tamper detection, and diff;
-- fail-closed cases (missing daigo, bad input, daigo exit 2 and 3, output that contradicts the exit code);
-- the demo.
-
-They are skipped when `daigo` cannot be found.
+End-to-end tests are skipped when `daigo` is not available. They cover `allow`/`deny`/`needs_confirmation` with `abduce`, assumptions and approval TTLs, `verify` and tamper detection, `diff`, fail-closed error paths, and `demo`.
 
 ## License
 

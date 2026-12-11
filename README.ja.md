@@ -2,9 +2,26 @@
 
 # daigo-guard
 
-Claude Code の `PreToolUse` フックです。ツール呼び出しを決定的なルールエンジン [daigo](https://github.com/tomohir0m/daigo-engine) で 1 件ずつ判定し、許可・拒否・要確認のどれかを返します。判定はすべて署名付きで、再生できる Receipt として残ります。
+[![CI](https://github.com/tomohir0m/daigo-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/tomohir0m/daigo-guard/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-`.claude/settings.json`:
+[daigo-engine](https://github.com/tomohir0m/daigo-engine) をバックエンドに使う、Claude Code 向けの `PreToolUse` フックです。
+
+正規表現のブラックリストや単純な許可／拒否ではなく、`.daigo` で書いたルールに基づいて各ツール呼び出しを判定します。結果は `allow`・`deny`・`needs_confirmation` のいずれかになり、根拠となったルールや不足している確認項目、ed25519 署名つきの Receipt を残します。
+
+## セットアップ
+
+`PATH` 上に [daigo-engine](https://github.com/tomohir0m/daigo-engine) の `daigo` コマンドが必要です（別の場所にある場合は `DAIGO_BIN` で指定します）。
+
+```sh
+cargo install --git https://github.com/tomohir0m/daigo-engine
+cargo install --git https://github.com/tomohir0m/daigo-guard
+
+cd your-project
+daigo-guard init --install-claude
+```
+
+`init` を実行すると、`.daigo-guard/` にプリセットのルールパックと署名用の鍵が作られます。`--install-claude` を付けると、既存の設定を残したまま `.claude/settings.json` にフックを追記します。
 
 ```json
 {
@@ -19,7 +36,9 @@ Claude Code の `PreToolUse` フックです。ツール呼び出しを決定的
 }
 ```
 
-`daigo-guard demo` は、作業用ディレクトリで本物の `daigo` を使って 4 つのシナリオを実行します（ツールの表示は英語です）:
+## デモ
+
+`daigo-guard demo` で、一時ディレクトリ上に本物の `daigo` を動かして 4 つのシナリオを確認できます（出力は英語です）。
 
 ```text
 $ daigo-guard demo
@@ -67,138 +86,116 @@ FAIL  tampered  SIGNATURE INVALID
 Demo finished: all four scenarios behaved as expected.
 ```
 
-## できること
+## 仕組み
 
-1. **sealed ルールで物理的に止めます。** `sealed` ルールの例外として認めるのは、そのルールと同じか上位の権威の根拠だけです。チームの手順書ルールや期限付きの承認では外せません。下位のルールが外そうとしていれば `daigo audit` が報告します。
-2. **聞くことを最小限にします。** 判定が未回答の入力（hole）しだいのときは `daigo abduce` を実行し、結論を変えうる質問だけを、最悪の場合のコストが最も小さくなる順に並べます。
-3. **推測は仮定として扱います。** ホスト名から推した環境など、フックが推測した内容は事実ではなく仮定として渡します。推測があって初めて成り立つ判定は、誰かが確認する（`approve env:<target>=<env>`）まで `needs_confirmation` です。
-4. **署名付きの Receipt を残します。** 判定はポリシーと入力のスナップショットを含む ed25519 署名付き Decision Receipt として保存されます。`daigo-guard verify` はそれをオフラインで再生し、署名や中身の変更を報告します。
-
-## インストール
-
-[daigo-engine](https://github.com/tomohir0m/daigo-engine) の `daigo` が `PATH` 上にあるか、そのパスが `DAIGO_BIN` に入っている必要があります。
+フックは標準入力の PreToolUse JSON から `guard.core` の事実と仮定を抽出し、次のコマンドで判定します。
 
 ```sh
-cargo install --git https://github.com/tomohir0m/daigo-engine
-cargo install --git https://github.com/tomohir0m/daigo-guard
-cd your-project
-daigo-guard init --install-claude
+daigo infer 'allow("tool_call")' policy --input-json - --verdict --json --receipt [--sign guard.hex]
 ```
 
-`init` はプリセットのポリシーパックと署名鍵を `.daigo-guard/` に書き出します。`--install-claude` を付けると、`.claude/settings.json` の他の設定を残したままフックを追加します。付けなければ上の設定例を表示します。
+単純な許可／拒否フックとの違いは次の点です。
 
-## コマンド
+- `sealed` による上位権限の保護: `sealed` の付いたルールは、同格以上の権限の根拠がない限り解除できません。チーム側の例外ルールや期限つきの承認では上書きできず、下位から解除しようとしたルールは `daigo audit` でもエラーになります。
+- 不足情報の最小質問（`abduce`）: 未回答の項目（hole）で判定が決まらない場合、`daigo abduce` を呼んで結論に関わる質問だけを最悪コスト最小の順で返します。
+- 推測を事実と混ぜない: ホスト名から環境を推定したような項目は、事実ではなく未確認の仮定（assumption）として渡します。推測に依存して初めて許可になるケースは、人間が `approve env:<target>=<env>` で確定するまで `needs_confirmation` になります。
+- 署名つき Receipt とオフライン検証: 判定ごとにルールと入力のスナップショットを含む ed25519 署名つき Receipt を保存します。`daigo-guard verify` で後からオフライン再生と改ざん検知ができます。
+- ガード自身の保護: `guard.integrity` により、エージェント側からの `daigo-guard approve` / `init` 実行、`.daigo-guard/` への書き込み、`.claude/settings*.json` の編集は `sealed` で禁止されています。承認は人間のターミナルからしか登録できません。
 
-| コマンド | 内容 |
+### 終了コードとフェイルクローズ
+
+Claude Code はフックが終了コード `2` を返すとツール実行を止め、標準エラーの内容をエージェントに渡します。
+
+| `daigo` 終了コード | 判定 | フック終了コード | 挙動 |
+| --- | --- | --- | --- |
+| `0` | `allow` | `0` | 出力なし（`log.jsonl` に Receipt ID を記録） |
+| `1` | `deny` | `2` | 根拠ルール・理由・Receipt ID を stderr へ出力 |
+| `4` | `needs_confirmation` | `2` | 未確認の仮定と `abduce` の質問を stderr へ出力 |
+| `2` / `3` / その他 | エラー | `2` | 安全側でブロック（fail-closed） |
+
+標準入力や `approvals.json` の読み込み失敗、`daigo` や `.daigo-guard/` の欠落、終了コードと JSON 判定の不一致が起きた場合もすべて終了コード `2` で止めます。
+
+## コマンド一覧
+
+| コマンド | 用途 |
 | --- | --- |
-| `init [--dir .daigo-guard] [--install-claude] [--force]` | プリセットパック、`guard.hex` / `guard.hex.pub`、フック設定を用意する |
-| `hook claude [--dir] [--policy] [--answers] [--sign] [--state]` | 標準入力の PreToolUse JSON からツール呼び出し 1 件を判定する |
-| `approve <key>=<value>... [--ttl 15m]` | hole への回答や推測の確認を期限付きで登録する。`--list`、`--revoke <key>`、`--clear` |
-| `verify [--state] [--pubkey] [--receipt <file>] [--json]` | すべての Receipt を `daigo replay --pubkey --require-signed` で再生する |
-| `diff --new <ファイルまたはフォルダ> [--fail-on-change] [--json]` | 新しいポリシーで `scenarios.json` の各シナリオがどう変わるかを示す |
-| `demo [--keep]` | 上の 4 シナリオ |
+| `init [--dir .daigo-guard] [--install-claude] [--force]` | ルールパック・署名鍵・フック設定の生成 |
+| `hook claude [--dir] [--policy] [--answers] [--sign] [--state]` | 標準入力の PreToolUse JSON を 1 件判定 |
+| `approve <key>=<value>... [--ttl 15m]` | hole 回答や推測の確認を期限つき登録（`--list`, `--revoke`, `--clear`） |
+| `verify [--state] [--pubkey] [--receipt <file>] [--json]` | 保存済み Receipt を署名検証つきでオフライン再生 |
+| `diff --new <path> [--fail-on-change] [--json]` | ルール改定前後の `scenarios.json` の判定差分を表示 |
+| `demo [--keep]` | 4 シナリオの動作確認デモを実行 |
 
-## フックの動き
-
-フックはツール呼び出しを `guard.core` の事実と仮定に変換します。そのうえで `.daigo-guard/` を作業ディレクトリにして `daigo infer 'allow("tool_call")' policy --input-json - --verdict --json --receipt [--sign guard.hex]` を実行します。
-
-| daigo の終了コード | 判定 | フック |
-| --- | --- | --- |
-| 0 | allow | 終了コード 0、出力なし。Receipt ID は `log.jsonl` に記録 |
-| 1 | deny | 終了コード 2。標準エラーに、ルール、sealed かどうか、根拠、Receipt ID |
-| 4 | needs_confirmation | 終了コード 2。標準エラーに、未確認の仮定と `daigo abduce` の質問 |
-| 2、3、その他 | 入力エラー・実行時エラー | 終了コード 2（fail-closed） |
-
-次の場合もフックは止めます（終了コード 2）:
-
-- 標準入力の JSON や `approvals.json` が読めない
-- `daigo` やガードディレクトリが見つからない
-- daigo の出力が終了コードと食い違う
-
-Claude Code は終了コード 2 で呼び出しを止め、標準エラーをエージェントに見せます。
-
-承認を書けるのは、ユーザーが自分のターミナルで実行したときだけです。`guard.integrity` モジュールがガード自体を sealed で守っており、ツール呼び出しの中では次を拒否します:
-
-- `daigo-guard approve` と `daigo-guard init`
-- `.daigo-guard/` 以下への書き込み
-- `.claude/settings*.json` の編集
-
-## ポリシーパック
+## 同梱のポリシーパック
 
 ```text
 .daigo-guard/
   policy/
     core.daigo        語彙: call, act, touches, target, target_env, table, dest, branch
     policy.daigo      allow(C) when call(C, _), cleared(C) unless block(C) unless deny(C)
-    prod.daigo        データベースとインフラ
-    git.daigo         force push、main への直接 push、作業内容の破棄
+    prod.daigo        DB・インフラ変更
+    git.daigo         force push、main への直接 push、作業破棄
     secrets.daigo     .env、*.pem、*.key、~/.ssh/*、credentials*
-    net.daigo         信頼していないホストへのデータ送信
+    net.daigo         未信頼ホストへのデータ送信
     fs.daigo          再帰削除
-    integrity.daigo   ガード自身のファイルと設定
-    inventory.daigo   既知のホスト・クラスタ・ワークスペースの環境（環境に合わせて編集）
-  context/batches.json  バッチが書き込み中のテーブル。外部述語として読む
-  scenarios.json      diff で使う代表的なツール呼び出し
-  guard.hex, guard.hex.pub, approvals.json, log.jsonl, state/   （公開鍵以外は生成される .gitignore で除外）
+    integrity.daigo   ガード本体・設定の改ざん防止
+    inventory.daigo   既知のホスト・クラスタ・ワークスペース定義（環境に合わせて編集）
+  context/batches.json  バッチ書き込み中テーブル（外部述語として参照）
+  scenarios.json        diff 用の代表シナリオ集
+  guard.hex, guard.hex.pub, approvals.json, log.jsonl, state/
 ```
 
-sealed ルール:
+`.daigo-guard/` 内に生成される `.gitignore` は秘密鍵や実行時ログを除外し、ルールと公開鍵だけを管理対象に残します。
 
-| ルール | 権威 | 例外 |
+### `sealed` ルール（承認で解除不可）
+
+| ルール | 権限レベル | 例外 |
 | --- | --- | --- |
-| `guard.secrets.r_no_secret_egress`: 同じ呼び出しで秘密ファイルを読み、データを送る | statutory | なし |
-| `guard.prod.r_batch_freeze`: `batch_running` にあるテーブルへの書き込み | corporate_policy | corporate_policy の `lift_order(T)` 事実 |
-| `guard.prod.r_no_prod_destroy`: 本番での `DROP` / `TRUNCATE`、`terraform destroy`、`kubectl delete` | corporate_policy | なし |
-| `guard.git.r_no_force_protected`: main・master への force push と削除 | corporate_policy | なし |
-| `guard.integrity.r_no_guard_change` | statutory | なし |
+| `guard.secrets.r_no_secret_egress` | `statutory` | なし |
+| `guard.integrity.r_no_guard_change` | `statutory` | なし |
+| `guard.prod.r_batch_freeze` | `corporate_policy` | `corporate_policy` 以上の `lift_order(T)` |
+| `guard.prod.r_no_prod_destroy` | `corporate_policy` | なし |
+| `guard.git.r_no_force_protected` | `corporate_policy` | なし |
 
-承認で外せるルール（team_rule の例外）:
+`r_no_secret_egress` は秘密ファイルの読み取りと外部送信を同一コマンドで行う操作を止めます。`r_no_prod_destroy` は本番での `DROP` / `TRUNCATE`、`terraform destroy`、`kubectl delete` を対象とし、`r_no_force_protected` は `main` / `master` への force push やブランチ削除を止めます。
 
-| ルール | 外せる hole |
+### 承認で解除できるルール（`team_rule`）
+
+| 対象 | 必要な hole |
 | --- | --- |
-| 本番の変更 | `?change_rows <= 100` と `?oncall_ok`、または `?has_incident` と `?oncall_ok` |
-| 秘密ファイルへのアクセス | `?secret_access_ok` |
-| 信頼していないホストへの送信 | `?egress_ok` |
-| main・master 以外への force push | `?force_push_ok` |
-| main への直接 push | `?direct_push_ok` |
-| `reset --hard`、`clean -f` など | `?discard_ok` |
+| 本番変更 | `(?change_rows <= 100` または `?has_incident)` かつ `?oncall_ok` |
+| 秘密ファイルアクセス | `?secret_access_ok` |
+| 未信頼ホストへの送信 | `?egress_ok` |
+| 通常ブランチへの force push | `?force_push_ok` |
+| `main` への直接 push | `?direct_push_ok` |
+| `git reset --hard` / `clean -f` | `?discard_ok` |
 | `rm -r` | `?delete_ok` |
 
-対象のどれかが本番のとき、どれかの環境が不明なとき、対象がないときは、本番の変更として扱います。`inventory.daigo` に書いた環境は事実です。名前に `prod`、`stg`、`dev` などを含むものは推測して、仮定として渡します。
+対象のいずれかが本番の場合、環境が不明な場合、対象が明示されていない場合はいずれも本番変更として扱います。`inventory.daigo` に書いたホストは事実扱い、名前（`prod` / `stg` / `dev` 等）からの推定は仮定扱いになります。
 
-## 認識するもの
+## 解析対象と制約
 
-| ツール | 認識する内容 |
-| --- | --- |
-| Bash | コマンドを POSIX シェルと同じように分解します。パイプ、`&&`、`;`、引用符、ヒアドキュメント、`$(...)`、`sh -c`、`ssh host cmd` と、`sudo`、`env`、`timeout`、`xargs` などのラッパーを扱います。 |
-| | `git push`（force、`+ref`、`:ref`、`--delete`、`--mirror`）、`reset --hard`、`clean -f`、`checkout --`、`restore`、`branch -D`、`stash drop` |
-| | `psql`、`mysql`、`mariadb`: SQL を `-c` / `-e`、ヒアドキュメント、パイプ、`-f` のファイルから取り出します。UPDATE、DELETE、INSERT、TRUNCATE、DROP、ALTER の対象テーブルも拾います。ホストは `-h`、URI、`PGHOST` から取ります。SQL が見えなければ書き込みとみなします。 |
-| | `kubectl`、`helm`: `--context` か kubeconfig のコンテキスト。`terraform` / `tofu`: ワークスペースと `-chdir` |
-| | `curl`、`wget`、`scp`、`rsync`、`nc`、`aws s3 cp`、`gsutil cp`: 送信か取得か、宛先ホスト |
-| | `rm -r`（`node_modules`、`target`、`dist` などは除く）、`find -delete` |
-| Read、Grep | ファイルの読み取りと秘密ファイルのパス |
-| Write、Edit、MultiEdit、NotebookEdit | ファイルの書き込み、秘密ファイルのパス、ガードのファイル |
-| WebFetch | 宛先ホスト |
+- `Bash`: POSIX シェル準拠でトークン分解（パイプ、`&&`、`;`、引用符、ヒアドキュメント、`$(...)`、`sh -c`、`ssh host cmd`、`sudo` / `env` / `timeout` / `xargs` ラッパー）。
+  - `git`: `push`（`--force`, `+ref`, `:ref`, `--delete`, `--mirror`）、`reset --hard`、`clean -f`、`checkout --`、`restore`、`branch -D`、`stash drop`
+  - `psql` / `mysql` / `mariadb`: `-c` / `-e`・ヒアドキュメント・パイプ・`-f` から SQL を抽出し、`UPDATE` / `DELETE` / `INSERT` / `TRUNCATE` / `DROP` / `ALTER` の対象テーブルとホスト（`-h` / URI / `PGHOST`）を取得。SQL が読み取れない場合は書き込み扱い
+  - `kubectl` / `helm`: `--context` または kubeconfig のコンテキスト。`terraform` / `tofu`: ワークスペースと `-chdir`
+  - `curl` / `wget` / `scp` / `rsync` / `nc` / `aws s3 cp` / `gsutil cp`: 送信／取得の区別と宛先ホスト
+  - `rm -r`（`node_modules` / `target` / `dist` 等は除外）、`find -delete`
+- `Read` / `Grep`: ファイル読み取りと秘密パスの検出
+- `Write` / `Edit` / `MultiEdit` / `NotebookEdit`: ファイル書き込み、秘密パス、ガード設定ファイルの検出
+- `WebFetch`: 宛先ホストの抽出
 
-読むのはコマンドの文字列だけです。`python migrate.py` のように、スクリプトやプログラムが内部でしていることは見えません。ルールで扱えるのは、ここで認識できたものだけです。
+解析はあくまでツール引数（コマンド文字列やパス）に対する静的な構文解析です。`python migrate.py` のようにスクリプト内部で行われる処理までは追えないため、ツール呼び出しの境界で見える範囲がルールの対象になります。
 
-## 開発
+## テスト
 
 ```sh
-cargo test                                  # 単体テスト
-DAIGO_BIN=/path/to/daigo cargo test         # 本物の daigo を使う E2E テストも実行
+cargo test                                  # 単体テスト（27 件）
+DAIGO_BIN=/path/to/daigo cargo test         # 本物の daigo を使う E2E テスト込み（+9 件）
 ```
 
-E2E テストは次を確かめます:
-
-- allow、sealed ルールでの deny、abduce 付きの needs_confirmation
-- 仮定、承認とその期限切れ
-- verify と改ざん検知、diff
-- fail-closed（daigo がない、入力が壊れている、daigo の終了コード 2 と 3、終了コードと食い違う出力）
-- demo
-
-`daigo` が見つからないときは E2E テストを飛ばします。
+`daigo` が見つからない場合、E2E テストは自動スキップされます。E2E では `allow` / `deny` / `abduce` つき `needs_confirmation`、仮定と承認の TTL、`verify` と改ざん検知、`diff`、各種 fail-closed、および `demo` を検証しています。
 
 ## ライセンス
 
-Apache-2.0。[LICENSE](LICENSE) と [NOTICE](NOTICE) を参照してください。
+Apache-2.0。詳細は [LICENSE](LICENSE) および [NOTICE](NOTICE) を参照してください。

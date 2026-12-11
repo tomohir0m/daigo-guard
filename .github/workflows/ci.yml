@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (unit, e2e & demo)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install solvers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gringo z3
+
+      - name: Install daigo (core only)
+        run: cargo install --git https://github.com/tomohir0m/daigo-engine --no-default-features --locked
+
+      - name: Run unit and e2e tests
+        run: cargo test -- --nocapture
+
+      - name: Smoke test demo
+        run: cargo run --release -- demo
