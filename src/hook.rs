@@ -181,7 +181,7 @@ fn decisive(node: &Value, entry: &str) -> Option<Rule> {
         let mut evidence = vec![];
         leaves(node, &mut evidence);
         let src = node.get("src").map(|s| format!("{} {}", s.get("source_id").and_then(|v| v.as_str()).unwrap_or(""), s.get("location").and_then(|v| v.as_str()).unwrap_or("")).trim().to_string()).unwrap_or_default();
-        let unless = node.get("unless_absent").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|u| u.as_str()).map(|u| u.split('（').next().unwrap_or(u).trim().to_string()).collect()).unwrap_or_default();
+        let unless = node.get("unless_absent").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|u| u.as_str()).map(leading_atom).collect()).unwrap_or_default();
         return Some(Rule {
             id: id.into(),
             sealed: node.get("sealed").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -216,6 +216,43 @@ fn leaves(node: &Value, out: &mut Vec<String>) {
             }
         }
     }
+}
+
+/// The atom at the start of `s` (name plus balanced parentheses), whatever annotation follows.
+/// Falls back to the whole text.
+fn leading_atom(s: &str) -> String {
+    let s = s.trim();
+    let name_end = s.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '?' | '@'))).unwrap_or(s.len());
+    if name_end == 0 {
+        return s.to_string();
+    }
+    if !s[name_end..].starts_with('(') {
+        return s[..name_end].to_string();
+    }
+    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+    for (i, c) in s.char_indices().skip(name_end) {
+        if quoted {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => quoted = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => quoted = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return s[..=i].to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+    s.to_string()
 }
 
 fn short_atom(a: &str) -> String {
@@ -346,6 +383,21 @@ mod tests {
         assert_eq!(r.src, "guard-policy.md P1");
         assert_eq!(r.unless, vec!["guard.prod.freeze_lifted(\"orders\")"]);
         assert_eq!(r.evidence, vec!["act(\"tool_call\", \"db_write\")  [this call]", "batch_running(\"orders\")  [external]"]);
+    }
+
+    #[test]
+    fn unless_atoms_ignore_annotations() {
+        for (raw, want) in [
+            ("guard.prod.freeze_lifted(\"orders\")（corporate_policy 以上の根拠では）", "guard.prod.freeze_lifted(\"orders\")"),
+            ("guard.prod.freeze_lifted(\"orders\") (only corporate_policy or higher)", "guard.prod.freeze_lifted(\"orders\")"),
+            ("  p(\"a)b\", \"c\\\"(\") [note]", "p(\"a)b\", \"c\\\"(\")"),
+            ("lifted", "lifted"),
+            ("lifted - no args", "lifted"),
+            ("broken(\"x\"", "broken(\"x\""),
+            ("（注釈だけ）", "（注釈だけ）"),
+        ] {
+            assert_eq!(leading_atom(raw), want, "{raw}");
+        }
     }
 
     #[test]
