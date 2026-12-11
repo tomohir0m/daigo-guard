@@ -1,9 +1,9 @@
 # Vocabulary shared by every guard module: what a single tool call does.
 # The hook states these as facts (certain) or assumptions (guessed) about the call "tool_call".
 module guard.core @version("1.0.0")
-export call, act, touches, target, target_env, table, dest, branch
+export call, act, touches, target, target_env, table, dest, branch, script, session_read_secret, strict_requested
 
-type action = enum("read_file", "write_file", "delete_recursive", "git_push", "git_force_push", "git_discard", "db_read", "db_write", "db_drop", "infra_apply", "infra_destroy", "k8s_apply", "k8s_delete", "net_send", "net_fetch", "guard_change")
+type action = enum("read_file", "write_file", "delete_recursive", "git_push", "git_force_push", "git_discard", "db_read", "db_write", "db_drop", "infra_apply", "infra_destroy", "k8s_apply", "k8s_delete", "net_send", "net_fetch", "guard_change", "unknown_tool", "opaque_script")
 type path_class = enum("secret", "other")
 type env = enum("dev", "staging", "prod")
 
@@ -17,3 +17,9 @@ pred target_env(target: str, e: env)
 pred table(c: id, t: str)
 pred dest(c: id, host: str)
 pred branch(c: id, b: str)
+# The script or inline code a call runs without the guard seeing its contents.
+pred script(c: id, path: str)
+# The session this call belongs to has read a secret file earlier (state/taint.json).
+pred session_read_secret(c: id)
+# The caller asked for strict checks (--strict).
+pred strict_requested(c: id)

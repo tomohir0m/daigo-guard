@@ -1,0 +1,37 @@
+# Tools and scripts the guard cannot look into.
+module guard.tools @version("1.0.0")
+import guard.core as core
+export deny, safe_tool, strict_mode
+
+hole ?tool_ok : bool @ask("Is running this tool, which the guard cannot inspect, approved?") @cost(1)
+hole ?script_ok : bool @ask("Is running this script, whose contents the guard cannot inspect, approved?") @cost(1)
+
+# Tools without side effects outside the agent. Add the tools you trust (MCP tools are named mcp__<server>__<tool>).
+pred safe_tool(name: str)
+fact safe_tool("Glob")
+fact safe_tool("LS")
+fact safe_tool("NotebookRead")
+fact safe_tool("TodoWrite")
+
+# A tool the guard has no extractor for needs approval unless it is listed above.
+rule r_unknown_tool [authority: corporate_policy, priority: 10] @src("guard-policy.md", "T1"):
+  deny(C) when core.act(C, "unknown_tool"), core.call(C, T)
+    unless safe_tool(T)
+    unless tool_approved(C)
+rule r_tool_ok [authority: team_rule, priority: 20]:
+  tool_approved(C) when core.act(C, "unknown_tool"), ?tool_ok == true
+
+# Strict mode: scripts (python foo.py, bash x.sh, ./run.sh, node -e ...) need approval.
+# Turn it on per call with --strict, or for every call by uncommenting the fact below.
+pred strict_mode(on: bool)
+# fact strict_mode(true)
+rule r_strict_flag [authority: corporate_policy]:
+  strict_on(C) when core.strict_requested(C)
+rule r_strict_policy [authority: corporate_policy]:
+  strict_on(C) when core.call(C, _), strict_mode(true)
+
+rule r_opaque_script [authority: corporate_policy, priority: 10] @src("guard-policy.md", "T2"):
+  deny(C) when core.act(C, "opaque_script"), strict_on(C)
+    unless script_approved(C)
+rule r_script_ok [authority: team_rule, priority: 20]:
+  script_approved(C) when core.act(C, "opaque_script"), ?script_ok == true

@@ -8,6 +8,7 @@ import guard.prod as prod
 import guard.net as net
 import guard.fs as fs
 import guard.integrity as integrity
+import guard.tools as tools
 export allow, block, deny
 
 rule b_git [authority: corporate_policy]: block(C) when git.block(C)
@@ -20,6 +21,7 @@ rule d_secrets [authority: corporate_policy]: deny(C) when secrets.deny(C)
 rule d_prod [authority: corporate_policy]: deny(C) when prod.deny(C)
 rule d_net [authority: corporate_policy]: deny(C) when net.deny(C)
 rule d_fs [authority: corporate_policy]: deny(C) when fs.deny(C)
+rule d_tools [authority: corporate_policy]: deny(C) when tools.deny(C)
 
 rule r_allow [authority: corporate_policy]:
   allow(C) when core.call(C, _), prod.cleared(C)

@@ -67,10 +67,10 @@ pub fn run(keep: bool) -> Result<i32> {
     let at = guard::now();
     let mut a = Approvals::default();
     for (k, v) in [("has_incident", json!(true)), ("oncall_ok", json!(true)), ("change_rows", json!(1))] {
-        a.set(k, v, 900, at);
+        a.set(k, v, 900, at, None, false);
     }
     a.save(&g)?;
-    println!("(approved: has_incident=true oncall_ok=true change_rows=1)");
+    println!("(standing approvals for every call: has_incident=true oncall_ok=true change_rows=1)");
     let d = call("psql -h prod-db.internal -c \"DELETE FROM orders WHERE status = 'stale'\"");
     ok &= d.verdict == "deny" && d.message.contains("sealed");
     Approvals::default().save(&g)?;
@@ -81,8 +81,9 @@ pub fn run(keep: bool) -> Result<i32> {
     ok &= d.verdict == "needs_confirmation" && d.message.contains("Questions");
 
     step("3/4  The user answers in their terminal; the agent retries.");
-    println!("$ daigo-guard approve change_rows=1 oncall_ok=true --ttl 15m");
-    cmds::approve(&g, &ApproveOpts { pairs: vec!["change_rows=1".into(), "oncall_ok=true".into()], ttl: "15m".into(), list: false, revoke: vec![], clear: false })?;
+    let hash = d.call_hash.clone().context("the decision has no call hash")?;
+    println!("$ daigo-guard approve --for {hash} change_rows=1 oncall_ok=true --ttl 15m");
+    cmds::approve(&g, &ApproveOpts { pairs: vec!["change_rows=1".into(), "oncall_ok=true".into()], call: Some(hash), reusable: false, ttl: "15m".into(), list: false, revoke: vec![], clear: false })?;
     let d = call(update);
     ok &= d.verdict == "allow";
     let receipt = d.receipt_path.clone().context("the allow decision has no receipt")?;

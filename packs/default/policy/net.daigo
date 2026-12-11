@@ -4,6 +4,7 @@ import guard.core as core
 export deny, trusted_host
 
 hole ?egress_ok : bool @ask("Is sending data to this destination approved?") @cost(1)
+hole ?send_after_secret_ok : bool @ask("This session has read a secret file. Is sending data off the machine now approved?") @cost(2)
 
 pred trusted_host(h: str)
 fact trusted_host("github.com")
@@ -17,3 +18,16 @@ rule r_egress [authority: corporate_policy, priority: 10] @src("guard-policy.md"
     unless egress_approved(C)
 rule r_egress_ok [authority: team_rule, priority: 20]:
   egress_approved(C) when core.act(C, "net_send"), ?egress_ok == true
+
+# Once the session has read a secret file, anything that could carry it off the machine needs
+# approval: every send, and fetches from untrusted hosts (the URL itself can carry data).
+# This tracks the session's history, not the bytes: it cannot tell whether the secret is in the data.
+rule r_send_after_secret [authority: corporate_policy, priority: 10] @src("guard-policy.md", "N2"):
+  deny(C) when core.act(C, "net_send"), core.session_read_secret(C)
+    unless after_secret_approved(C)
+rule r_fetch_after_secret [authority: corporate_policy, priority: 10] @src("guard-policy.md", "N3"):
+  deny(C) when core.act(C, "net_fetch"), core.session_read_secret(C), core.dest(C, H)
+    unless trusted_host(H)
+    unless after_secret_approved(C)
+rule r_after_secret_ok [authority: team_rule, priority: 20]:
+  after_secret_approved(C) when core.session_read_secret(C), ?send_after_secret_ok == true

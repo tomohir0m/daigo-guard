@@ -15,6 +15,7 @@ pub const PACK: &[(&str, &str)] = &[
     ("policy/net.daigo", include_str!("../packs/default/policy/net.daigo")),
     ("policy/fs.daigo", include_str!("../packs/default/policy/fs.daigo")),
     ("policy/integrity.daigo", include_str!("../packs/default/policy/integrity.daigo")),
+    ("policy/tools.daigo", include_str!("../packs/default/policy/tools.daigo")),
     ("policy/policy.daigo", include_str!("../packs/default/policy/policy.daigo")),
     ("context/batches.json", include_str!("../packs/default/context/batches.json")),
     ("scenarios.json", include_str!("../packs/default/scenarios.json")),
@@ -108,6 +109,10 @@ pub fn install(path: &Path, command: &str) -> Result<bool> {
 
 pub struct ApproveOpts {
     pub pairs: Vec<String>,
+    /// Call hash shown by NEEDS CONFIRMATION; hole answers then apply to that call only.
+    pub call: Option<String>,
+    /// Keep the answers until the TTL instead of consuming them on the first allowed call.
+    pub reusable: bool,
     pub ttl: String,
     pub list: bool,
     pub revoke: Vec<String>,
@@ -128,6 +133,11 @@ pub fn approve(g: &Guard, o: &ApproveOpts) -> Result<i32> {
         store.approvals.retain(|a| &a.key != k);
         println!("{} {k}", if store.approvals.len() < before { "Revoked" } else { "No approval for" });
     }
+    if let Some(h) = &o.call {
+        if h.len() != crate::hook::HASH_LEN || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!("--for takes the {}-character call hash shown by NEEDS CONFIRMATION, got {h:?}", crate::hook::HASH_LEN);
+        }
+    }
     if !o.pairs.is_empty() {
         let ttl = guard::parse_ttl(&o.ttl)?;
         let holes = guard::declared_holes(&g.policy());
@@ -147,9 +157,20 @@ pub fn approve(g: &Guard, o: &ApproveOpts) -> Result<i32> {
                 parsed.push((k.to_string(), guard::parse_value(v)));
             }
         }
+        let holes_given = parsed.iter().any(|(k, _)| !k.contains(':'));
+        if holes_given && o.call.is_none() && !o.reusable {
+            bail!("hole answers need --for <call hash> (shown by NEEDS CONFIRMATION), or --reusable for an answer that applies to every call until it expires");
+        }
         for (k, v) in parsed {
-            println!("Approved {k} = {v} until {}", guard::rfc3339(at + ttl));
-            store.set(&k, v, ttl, at);
+            // a confirmed guess states a fact about a target, so it is never limited to one call
+            let (call, once) = if k.contains(':') { (None, false) } else { (o.call.as_deref(), !o.reusable) };
+            let scope = match (call, once) {
+                (Some(h), true) => format!(" for call {h} (one use)"),
+                (Some(h), false) => format!(" for call {h}"),
+                (None, _) => String::new(),
+            };
+            println!("Approved {k} = {v}{scope} until {}", guard::rfc3339(at + ttl));
+            store.set(&k, v, ttl, at, call, once);
         }
     }
     store.approvals.retain(|a| a.expires > at);
@@ -161,7 +182,12 @@ pub fn approve(g: &Guard, o: &ApproveOpts) -> Result<i32> {
             println!("No active approvals.");
         }
         for a in &store.approvals {
-            println!("{} = {}  (expires {}, in {}s)", a.key, a.value, guard::rfc3339(a.expires), a.expires - at);
+            let scope = match (&a.call, a.once) {
+                (Some(h), true) => format!("call {h}, one use"),
+                (Some(h), false) => format!("call {h}"),
+                (None, _) => "any call".into(),
+            };
+            println!("{} = {}  [{scope}]  (expires {}, in {}s)", a.key, a.value, guard::rfc3339(a.expires), a.expires - at);
         }
     }
     Ok(0)

@@ -35,6 +35,10 @@ impl Guard {
     pub fn log(&self) -> PathBuf {
         self.dir.join("log.jsonl")
     }
+    /// Sessions that have read a secret file: state/taint.json.
+    pub fn taint(&self) -> PathBuf {
+        self.state().join("taint.json")
+    }
 
     /// `--dir`, then `$CLAUDE_PROJECT_DIR/.daigo-guard`, then the nearest `.daigo-guard` above `from`.
     pub fn find(explicit: Option<&Path>, from: Option<&Path>) -> Result<Guard> {
@@ -118,6 +122,12 @@ pub struct Approval {
     pub value: Value,
     pub created: u64,
     pub expires: u64,
+    /// The call hash this approval is limited to; none means any call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<String>,
+    /// Consumed by the first call it lets through.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub once: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -135,18 +145,21 @@ impl Approvals {
     }
 
     pub fn save(&self, g: &Guard) -> Result<()> {
-        write_atomic(&g.approvals(), &(serde_json::to_string_pretty(self)? + "\n"))
+        write_private(&g.approvals(), &(serde_json::to_string_pretty(self)? + "\n"))
     }
 
     pub fn active(&self, at: u64) -> impl Iterator<Item = &Approval> {
         self.approvals.iter().filter(move |a| a.expires > at)
     }
 
-    /// Hole answers, and confirmed guesses (keys with a `:`).
-    pub fn split(&self, at: u64) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
+    /// Hole answers and confirmed guesses (keys with a `:`) that apply to the call `hash`.
+    /// An approval limited to this call wins over one for any call.
+    pub fn split(&self, at: u64, hash: &str) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
         let mut answers = BTreeMap::new();
         let mut confirmed = BTreeMap::new();
-        for a in self.active(at) {
+        let applies = self.active(at).filter(|a| a.call.as_deref().map_or(true, |c| c == hash));
+        let (scoped, any): (Vec<&Approval>, Vec<&Approval>) = applies.partition(|a| a.call.is_some());
+        for a in any.into_iter().chain(scoped) {
             if a.key.contains(':') {
                 confirmed.insert(a.key.clone(), a.value.as_str().map(String::from).unwrap_or_else(|| a.value.to_string()));
             } else {
@@ -156,9 +169,16 @@ impl Approvals {
         (answers, confirmed)
     }
 
-    pub fn set(&mut self, key: &str, value: Value, ttl: u64, at: u64) {
-        self.approvals.retain(|a| a.key != key && a.expires > at);
-        self.approvals.push(Approval { key: key.into(), value, created: at, expires: at + ttl });
+    pub fn set(&mut self, key: &str, value: Value, ttl: u64, at: u64, call: Option<&str>, once: bool) {
+        self.approvals.retain(|a| !(a.key == key && a.call.as_deref() == call) && a.expires > at);
+        self.approvals.push(Approval { key: key.into(), value, created: at, expires: at + ttl, call: call.map(String::from), once });
+    }
+
+    /// Removes the one-time approvals for the call `hash`; returns how many there were.
+    pub fn consume(&mut self, hash: &str) -> usize {
+        let before = self.approvals.len();
+        self.approvals.retain(|a| !(a.once && a.call.as_deref() == Some(hash)));
+        before - self.approvals.len()
     }
 }
 
@@ -168,6 +188,54 @@ pub fn parse_value(s: &str) -> Value {
         "false" => Value::Bool(false),
         _ => s.parse::<i64>().map(Value::from).unwrap_or_else(|_| Value::String(s.to_string())),
     }
+}
+
+/// Like `write_atomic`, but the file is readable and writable by the owner only (0600 on Unix).
+pub fn write_private(path: &Path, text: &str) -> Result<()> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(&tmp).with_context(|| format!("cannot write {}", tmp.display()))?;
+    #[cfg(unix)]
+    f.set_permissions(<std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600))?;
+    f.write_all(text.as_bytes()).with_context(|| format!("cannot write {}", tmp.display()))?;
+    drop(f);
+    std::fs::rename(&tmp, path).with_context(|| format!("cannot replace {}", path.display()))
+}
+
+/// Whether the session has read a secret file (recorded in state/taint.json).
+pub fn tainted(g: &Guard, session: &str) -> bool {
+    if session.is_empty() {
+        return false;
+    }
+    let v: Value = std::fs::read_to_string(g.taint()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    v.pointer("/sessions").and_then(|s| s.get(session)).is_some()
+}
+
+/// Records that the session read the secret files `paths`.
+pub fn taint(g: &Guard, session: &str, paths: &[String], at: u64) -> Result<()> {
+    if session.is_empty() {
+        return Ok(());
+    }
+    let mut v: Value = std::fs::read_to_string(g.taint()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({ "sessions": {} }));
+    if !v.get("sessions").map_or(false, |s| s.is_object()) {
+        v = serde_json::json!({ "sessions": {} });
+    }
+    let sessions = v["sessions"].as_object_mut().expect("object");
+    let e = sessions.entry(session.to_string()).or_insert_with(|| serde_json::json!({ "since": rfc3339(at), "paths": [] }));
+    if let Some(list) = e.get_mut("paths").and_then(|p| p.as_array_mut()) {
+        for p in paths {
+            if !list.iter().any(|x| x.as_str() == Some(p)) {
+                list.push(Value::String(p.clone()));
+            }
+        }
+    }
+    write_private(&g.taint(), &(serde_json::to_string_pretty(&v)? + "\n"))
 }
 
 pub fn write_atomic(path: &Path, text: &str) -> Result<()> {
@@ -313,15 +381,31 @@ mod tests {
     #[test]
     fn approvals_expire_and_split() {
         let mut a = Approvals::default();
-        a.set("oncall_ok", Value::Bool(true), 60, 1000);
-        a.set("env:db7", Value::String("dev".into()), 60, 1000);
-        a.set("change_rows", Value::from(5), 10, 1000);
-        let (ans, conf) = a.split(1030);
+        a.set("oncall_ok", Value::Bool(true), 60, 1000, None, false);
+        a.set("env:db7", Value::String("dev".into()), 60, 1000, None, false);
+        a.set("change_rows", Value::from(5), 10, 1000, None, false);
+        let (ans, conf) = a.split(1030, "h1");
         assert_eq!(ans.keys().collect::<Vec<_>>(), vec!["oncall_ok"]);
         assert_eq!(conf.get("env:db7").map(String::as_str), Some("dev"));
-        a.set("oncall_ok", Value::Bool(false), 60, 1030);
+        a.set("oncall_ok", Value::Bool(false), 60, 1030, None, false);
         assert_eq!(a.approvals.iter().filter(|x| x.key == "oncall_ok").count(), 1);
         assert_eq!(parse_value("20"), Value::from(20));
         assert_eq!(parse_value("prod"), Value::String("prod".into()));
+    }
+
+    #[test]
+    fn scoped_approvals_apply_to_one_call_and_are_consumed() {
+        let mut a = Approvals::default();
+        a.set("oncall_ok", Value::Bool(false), 60, 1000, None, false);
+        a.set("oncall_ok", Value::Bool(true), 60, 1000, Some("aaaa"), true);
+        a.set("change_rows", Value::from(3), 60, 1000, Some("bbbb"), true);
+        let (ans, _) = a.split(1010, "aaaa");
+        assert_eq!(ans.get("oncall_ok"), Some(&Value::Bool(true)));
+        assert!(!ans.contains_key("change_rows"));
+        let (ans, _) = a.split(1010, "cccc");
+        assert_eq!(ans.get("oncall_ok"), Some(&Value::Bool(false)));
+        assert_eq!(a.consume("aaaa"), 1);
+        assert_eq!(a.consume("aaaa"), 0);
+        assert_eq!(a.approvals.len(), 2);
     }
 }

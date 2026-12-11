@@ -68,7 +68,7 @@ $ daigo-guard demo
 context/batches.json: a batch job is writing the table `orders`.
 
 == 1/4  Sealed rule. An incident approval is on file, yet the frozen table stays frozen.
-(approved: has_incident=true oncall_ok=true change_rows=1)
+(standing approvals for every call: has_incident=true oncall_ok=true change_rows=1)
 $ psql -h prod-db.internal -c "DELETE FROM orders WHERE status = 'stale'"
 daigo-guard: DENY  Bash: psql -h prod-db.internal -c "DELETE FROM orders WHERE status = 'stale'"
   rule:    guard.prod.r_batch_freeze  [sealed, corporate_policy]  (guard-policy.md P1)
@@ -79,30 +79,32 @@ daigo-guard: DENY  Bash: psql -h prod-db.internal -c "DELETE FROM orders WHERE s
            batch_running("orders")  [external]
   no exception: guard.prod.freeze_lifted("orders") (only corporate_policy or higher evidence counts)
   This rule is sealed: approvals and team-level exceptions cannot lift it.
-  receipt: rcpt_9748aabe3b60fe65873b6cd8 (signed)
+  receipt: rcpt_31ae067bce478088f33ff997 (signed)
 
 == 2/4  A production change with nothing approved: the fewest questions, cheapest first.
 $ psql -h prod-db.internal -c "UPDATE customers SET tier = 'gold' WHERE id = 42"
 daigo-guard: NEEDS CONFIRMATION  Bash: psql -h prod-db.internal -c "UPDATE customers SET tier = 'gold' WHERE id = 42"
+  call:    3a85b8d1b713
   Questions, in order (worst-case cost 4; later ones may become unnecessary):
     1. ?oncall_ok     Has the on-call owner approved this change?  (cost 2)
     2. ?change_rows   How many rows or resources will this change affect?  (cost 1; decides: ?change_rows <= 100 | ?change_rows > 100)
     3. ?has_incident  Is this change needed to resolve an open incident?  (cost 1)
   To proceed, ask the user to run in their own terminal:
-    daigo-guard approve oncall_ok=<true|false> change_rows=<number> has_incident=<true|false> --ttl 15m
+    daigo-guard approve --for 3a85b8d1b713 oncall_ok=<true|false> change_rows=<number> has_incident=<true|false> --ttl 15m
   then retry. Do not run daigo-guard approve yourself; the guard blocks it.
-  receipt: rcpt_2b393cc66a41e849b06ae3d5 (signed)
+  The answers apply to this exact call only and are used up when it is allowed.
+  receipt: rcpt_b4b381c71288026baf8f0038 (signed)
 
 == 3/4  The user answers in their terminal; the agent retries.
-$ daigo-guard approve change_rows=1 oncall_ok=true --ttl 15m
-Approved change_rows = 1 until 2026-12-11T14:58:58Z
-Approved oncall_ok = true until 2026-12-11T14:58:58Z
+$ daigo-guard approve --for 3a85b8d1b713 change_rows=1 oncall_ok=true --ttl 15m
+Approved change_rows = 1 for call 3a85b8d1b713 (one use) until 2026-12-11T18:26:45Z
+Approved oncall_ok = true for call 3a85b8d1b713 (one use) until 2026-12-11T18:26:45Z
 $ psql -h prod-db.internal -c "UPDATE customers SET tier = 'gold' WHERE id = 42"
-daigo-guard: ALLOW  receipt rcpt_632f0cde8793e5ee7626c521 (signed)
+daigo-guard: ALLOW  receipt rcpt_4fde5aba2c5239e41f7d2505 (signed)
 
 == 4/4  Offline replay of the signed receipt, then of a copy with one character changed.
 $ daigo-guard verify
-OK    rcpt_632f0cde8793e5ee7626c521  signature valid
+OK    rcpt_4fde5aba2c5239e41f7d2505  signature valid
 $ daigo-guard verify --receipt tampered.json   (1 character changed)
 FAIL  tampered  SIGNATURE INVALID
 
@@ -123,7 +125,10 @@ daigo infer 'allow("tool_call")' policy --input-json - --verdict --json --receip
 - 不足情報の最小質問（`abduce`）: 未回答の項目（hole）で判定が決まらない場合、`daigo abduce` を呼んで結論に関わる質問だけを最悪コスト最小の順で返します。
 - 推測を事実と混ぜない: ホスト名から環境を推定したような項目は、事実ではなく未確認の仮定（assumption）として渡します。推測に依存して初めて許可になるケースは、人間が `approve env:<target>=<env>` で確定するまで `needs_confirmation` になります。
 - 署名つき Receipt とオフライン検証: 判定ごとにルールと入力のスナップショットを含む ed25519 署名つき Receipt を保存します。`daigo-guard verify` で後からオフライン再生と改ざん検知ができます。
-- ガード自身の保護: `guard.integrity` により、エージェント側からの `daigo-guard approve` / `init` 実行、`.daigo-guard/` への書き込み、`.claude/settings*.json` の編集は `sealed` で禁止されています。承認は人間のターミナルからしか登録できません。
+- 承認はその操作だけに紐付く: `NEEDS CONFIRMATION` は操作の指紋（ツール・入力・作業ディレクトリの SHA-256）を `call:` として表示します。`approve --for <hash>` の回答はその操作だけに効き、許可された時点で消費されるため、あるテーブル向けの承認を別のテーブルに使い回すことはできません。`--reusable` を付けると TTL まで残ります（`--for` ありならその操作に、なしならすべての操作に）。推測の確認（`env:<target>=<env>`）は対象についての事実なので、常にすべての操作に効きます。
+- 秘密情報を読んだセッションの記録: セッションが秘密ファイル（`.env` など）を読むことを許可されたあとは、同じセッションでのデータ送信と未信頼ホストからの取得に `?send_after_secret_ok` が必要になります。追跡するのはセッションの履歴（`state/taint.json`）で、バイト列ではありません（DLP ではありません）。
+- 中身の見えないツールとスクリプト: 抽出器のないツール（MCP ツールなど）は、`tools.daigo` で安全と宣言しない限り `?tool_ok` が必要です。スクリプト（`python foo.py`、`bash x.sh`、`./run.sh`、`node -e ...`）は `opaque_script` として記録し、`--strict`（または `tools.daigo` の `fact strict_mode(true)`）のときは `?script_ok` が必要になります。
+- ガード自身の保護: `guard.integrity` により、エージェント側からの `daigo-guard approve` / `init` 実行、`.daigo-guard/` への書き込み、`.claude/settings*.json` の編集は `sealed` で禁止されています。シンボリックリンク経由（パスは実体に解決して判定）や glob パターン、Receipt や state を書く・署名する・`exec:` を許す `daigo` の実行も同じ扱いです。承認は人間のターミナルからしか登録できません。
 
 ### 終了コードとフェイルクローズ
 
@@ -143,10 +148,10 @@ daigo infer 'allow("tool_call")' policy --input-json - --verdict --json --receip
 | コマンド | 用途 |
 | --- | --- |
 | `init [--dir .daigo-guard] [--install-claude] [--force]` | ルールパック・署名鍵・任意の Claude Code フック設定を生成 |
-| `check --cmd/--read/--write/--fetch [...] [--sign] [--json]` | コマンド・ファイル操作・URL を直接 1 件判定 |
-| `hook generic [--dir] [--policy] [--answers] [--sign] [--json]` | 標準入力の汎用 JSON から 1 件判定 |
-| `hook claude [--dir] [--policy] [--answers] [--sign] [--state]` | 標準入力の Claude Code PreToolUse JSON から 1 件判定 |
-| `approve <key>=<value>... [--ttl 15m]` | hole 回答や推測の確認を期限つき登録（`--list`, `--revoke`, `--clear`） |
+| `check --cmd/--read/--write/--fetch [...] [--session <id>] [--strict] [--sign] [--json]` | コマンド・ファイル操作・URL を直接 1 件判定 |
+| `hook generic [--dir] [--policy] [--answers] [--sign] [--strict] [--json]` | 標準入力の汎用 JSON から 1 件判定 |
+| `hook claude [--dir] [--policy] [--answers] [--sign] [--strict] [--state]` | 標準入力の Claude Code PreToolUse JSON から 1 件判定 |
+| `approve --for <hash> <key>=<value>... [--reusable] [--ttl 15m]` | 1 つの操作への hole 回答や推測の確認を期限つき登録（`--list`, `--revoke`, `--clear`） |
 | `verify [--state] [--pubkey] [--receipt <file>] [--json]` | 保存済み Receipt を署名検証つきでオフライン再生 |
 | `diff --new <path> [--fail-on-change] [--json]` | ルール改定前後の `scenarios.json` の判定差分を表示 |
 | `demo [--keep]` | 4 シナリオの動作確認デモを実行 |
@@ -156,18 +161,19 @@ daigo infer 'allow("tool_call")' policy --input-json - --verdict --json --receip
 ```text
 .daigo-guard/
   policy/
-    core.daigo        語彙: call, act, touches, target, target_env, table, dest, branch
+    core.daigo        語彙: call, act, touches, target, target_env, table, dest, branch, script など
     policy.daigo      allow(C) when call(C, _), cleared(C) unless block(C) unless deny(C)
     prod.daigo        DB・インフラ変更
     git.daigo         force push、main への直接 push、作業破棄
     secrets.daigo     .env、*.pem、*.key、~/.ssh/*、credentials*
-    net.daigo         未信頼ホストへのデータ送信
+    net.daigo         未信頼ホストへのデータ送信、秘密を読んだあとの送信
     fs.daigo          再帰削除
     integrity.daigo   ガード本体・設定の改ざん防止
+    tools.daigo       抽出器のないツール、strict モードでのスクリプト
     inventory.daigo   既知のホスト・クラスタ・ワークスペース定義（環境に合わせて編集）
   context/batches.json  バッチ書き込み中テーブル（外部述語として参照）
   scenarios.json        diff 用の代表シナリオ集
-  guard.hex, guard.hex.pub, approvals.json, log.jsonl, state/
+  guard.hex, guard.hex.pub, approvals.json, log.jsonl, state/  （guard.hex と approvals.json は 0600）
 ```
 
 `.daigo-guard/` 内に生成される `.gitignore` は秘密鍵や実行時ログを除外し、ルールと公開鍵だけを管理対象に残します。
@@ -182,7 +188,7 @@ daigo infer 'allow("tool_call")' policy --input-json - --verdict --json --receip
 | `guard.prod.r_no_prod_destroy` | `corporate_policy` | なし |
 | `guard.git.r_no_force_protected` | `corporate_policy` | なし |
 
-`r_no_secret_egress` は秘密ファイルの読み取りと外部送信を同一コマンドで行う操作を止めます。`r_no_prod_destroy` は本番での `DROP` / `TRUNCATE`、`terraform destroy`、`kubectl delete` を対象とし、`r_no_force_protected` は `main` / `master` への force push やブランチ削除を止めます。
+`r_no_secret_egress` は秘密ファイルの読み取りと外部送信を同一コマンドで行う操作を止めます。別々の操作に分けた場合は、`net.daigo` がセッションの記録をもとに確認を求めます。`r_no_prod_destroy` は本番での `DROP` / `TRUNCATE`、`terraform destroy`、`kubectl delete` を対象とし、`r_no_force_protected` は `main` / `master` への force push やブランチ削除を止めます。
 
 ### 承認で解除できるルール（`team_rule`）
 
@@ -195,6 +201,9 @@ daigo infer 'allow("tool_call")' policy --input-json - --verdict --json --receip
 | `main` への直接 push | `?direct_push_ok` |
 | `git reset --hard` / `clean -f` | `?discard_ok` |
 | `rm -r` | `?delete_ok` |
+| 秘密を読んだセッションでの送信・未信頼ホストからの取得 | `?send_after_secret_ok` |
+| `tools.daigo` にないツール | `?tool_ok` |
+| `--strict` 時のスクリプト | `?script_ok` |
 
 対象のいずれかが本番の場合、環境が不明な場合、対象が明示されていない場合はいずれも本番変更として扱います。`inventory.daigo` に書いたホストは事実扱い、名前（`prod` / `stg` / `dev` 等）からの推定は仮定扱いになります。
 
@@ -210,7 +219,7 @@ daigo infer 'allow("tool_call")' policy --input-json - --verdict --json --receip
 - `Write` / `Edit` / `MultiEdit` / `NotebookEdit`: ファイル書き込み、秘密パス、ガード設定ファイルの検出
 - `WebFetch`: 宛先ホストの抽出
 
-解析はあくまでツール引数（コマンド文字列やパス）に対する静的な構文解析であり、`python migrate.py` のようなスクリプト内部の処理までは追えません。`daigo-guard` は OS サンドボックスやネットワーク隔離を置き換えるものではなく、その上で業務ルール・承認・監査証跡を担う多層防御のポリシー層として併用する設計です。
+解析はあくまでツール引数（コマンド文字列やパス）に対する静的な構文解析であり、`python migrate.py` のようなスクリプト内部の処理までは追えません（`--strict` で承認を必須にできます）。シェル変数やコマンド出力の展開もせず、秘密を読んだ記録はセッション単位で、データの流れをバイト単位で追うものではありません。`daigo-guard` は OS サンドボックスやネットワーク隔離を置き換えるものではなく、その上で業務ルール・承認・監査証跡を担う多層防御のポリシー層として併用する設計です。
 
 ## 性能
 
@@ -225,11 +234,11 @@ Linux 上で `--sign`（ed25519 署名つき Receipt 書き込み）を有効に
 ## テスト
 
 ```sh
-cargo test                                  # 単体テスト（28 件）
-DAIGO_BIN=/path/to/daigo cargo test         # 本物の daigo を使う E2E テスト込み（+10 件）
+cargo test                                  # 単体テスト（32 件）
+DAIGO_BIN=/path/to/daigo cargo test         # 本物の daigo を使う E2E テスト込み（+13 件）
 ```
 
-`daigo` が見つからない場合、E2E テストは自動スキップされます。E2E では `allow` / `deny` / `abduce` つき `needs_confirmation`、仮定と承認の TTL、`verify` と改ざん検知、`diff`、各種 fail-closed、および `demo` を検証しています。
+`daigo` が見つからない場合、E2E テストは自動スキップされます。E2E では `allow` / `deny` / `abduce` つき `needs_confirmation`、仮定、操作に紐付く 1 回限りの承認と TTL、秘密を読んだセッションの記録、未知のツールと `--strict`、シンボリックリンク経由の書き込み、`verify` と改ざん検知、`diff`、各種 fail-closed、および `demo` を検証しています。
 
 ## ライセンス
 

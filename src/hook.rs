@@ -14,6 +14,8 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 pub const CALL: &str = "tool_call";
+/// Hex characters of the call hash shown to the user and given to `approve --for`.
+pub const HASH_LEN: usize = 12;
 
 #[derive(Default, Clone)]
 pub struct Opts {
@@ -22,6 +24,7 @@ pub struct Opts {
     pub answers: Option<PathBuf>,
     pub sign: bool,
     pub state: Option<PathBuf>,
+    pub strict: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -43,6 +46,9 @@ pub struct Decision {
     pub receipt_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receipt_path: Option<PathBuf>,
+    /// What `approve --for` takes to answer for this call only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_hash: Option<String>,
 }
 
 impl Decision {
@@ -72,7 +78,39 @@ fn fail_closed(e: anyhow::Error) -> Decision {
         message: format!("daigo-guard: BLOCKED (fail-closed): {e:#}\n"),
         receipt_id: None,
         receipt_path: None,
+        call_hash: None,
     }
+}
+
+/// Keys sorted at every level, so the hash does not depend on the order the agent wrote them in.
+fn canonical(v: &Value) -> Value {
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            Value::Object(keys.into_iter().map(|k| (k.clone(), canonical(&m[k]))).collect())
+        }
+        Value::Array(a) => Value::Array(a.iter().map(canonical).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Fingerprint of what a call does: tool, input (without cosmetic fields) and working directory.
+pub fn call_hash(call: &Call) -> String {
+    use sha2::{Digest, Sha256};
+    let mut input = canonical(&call.tool_input);
+    if let Some(m) = input.as_object_mut() {
+        for k in ["description", "timeout"] {
+            m.remove(k);
+        }
+    }
+    let mut h = Sha256::new();
+    h.update(call.tool.as_bytes());
+    h.update([0]);
+    h.update(input.to_string().as_bytes());
+    h.update([0]);
+    h.update(call.cwd.to_string_lossy().as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()[..HASH_LEN].to_string()
 }
 
 pub fn claude(opts: &Opts, stdin: &str) -> Decision {
@@ -96,6 +134,8 @@ fn normalize_tool_name(name: &str) -> String {
         "multiedit" | "multi_edit" => "MultiEdit".into(),
         "notebookedit" | "notebook_edit" => "NotebookEdit".into(),
         "grep" | "search" => "Grep".into(),
+        "glob" => "Glob".into(),
+        "ls" | "list_dir" | "list_directory" => "LS".into(),
         "webfetch" | "web_fetch" | "fetch" | "http" => "WebFetch".into(),
         _ => name.to_string(),
     }
@@ -163,7 +203,9 @@ fn decide_call(opts: &Opts, call: &Call) -> Result<Decision> {
     let g = Guard::find(opts.dir.as_deref(), Some(&call.cwd))?;
 
     let at = guard::now();
-    let (mut answers, confirmed) = Approvals::load(&g)?.split(at);
+    let hash = call_hash(call);
+    let mut store = Approvals::load(&g)?;
+    let (mut answers, confirmed) = store.split(at, &hash);
     if let Some(f) = &opts.answers {
         let text = std::fs::read_to_string(f).with_context(|| format!("cannot read {}", f.display()))?;
         let extra: BTreeMap<String, Value> = serde_json::from_str(&text).with_context(|| format!("{} is not a JSON object", f.display()))?;
@@ -181,6 +223,8 @@ fn decide_call(opts: &Opts, call: &Call) -> Result<Decision> {
     }
     ctx.confirmed = confirmed;
     ctx.guard_dir = Some(g.dir.clone());
+    ctx.tainted = guard::tainted(&g, &call.session);
+    ctx.strict = opts.strict;
     let x = extract::extract(&call.tool, &call.tool_input, &ctx);
 
     let input = json!({
@@ -224,6 +268,16 @@ fn decide_call(opts: &Opts, call: &Call) -> Result<Decision> {
     let receipt_id = out.json.as_ref().and_then(|j| j.pointer("/receipt/receipt_id")).and_then(|v| v.as_str()).map(String::from);
     let receipt_path = out.json.as_ref().and_then(|j| j.get("receipt_path")).and_then(|v| v.as_str()).map(|p| g.dir.join(p));
 
+    if verdict == "allow" {
+        if store.consume(&hash) > 0 {
+            store.save(&g)?;
+        }
+        let secrets: Vec<String> = x.facts.iter().filter(|f| f.pred.ends_with(".touches") && f.args.get(1).and_then(|v| v.as_str()) == Some("secret")).filter_map(|f| f.args.get(2).and_then(|v| v.as_str()).map(String::from)).collect();
+        if !secrets.is_empty() {
+            guard::taint(&g, &call.session, &secrets, at)?;
+        }
+    }
+
     let mut msg = String::new();
     let mut rule = None;
     match verdict.as_str() {
@@ -234,7 +288,8 @@ fn decide_call(opts: &Opts, call: &Call) -> Result<Decision> {
         }
         _ => {
             let _ = writeln!(msg, "daigo-guard: NEEDS CONFIRMATION  {}", x.summary);
-            explain_confirmation(&r, &res, &mut msg)?;
+            let _ = writeln!(msg, "  call:    {hash}");
+            explain_confirmation(&r, &res, &hash, &mut msg)?;
         }
     }
     if verdict != "allow" {
@@ -246,12 +301,13 @@ fn decide_call(opts: &Opts, call: &Call) -> Result<Decision> {
         "time": guard::rfc3339(at),
         "session": call.session,
         "tool": call.tool,
+        "call_hash": hash,
         "summary": x.summary,
         "verdict": verdict,
         "rule": rule,
         "receipt_id": receipt_id,
     }));
-    Ok(Decision { verdict, message: msg, receipt_id, receipt_path })
+    Ok(Decision { verdict, message: msg, receipt_id, receipt_path, call_hash: Some(hash) })
 }
 
 fn log(g: &Guard, entry: Value) {
@@ -423,7 +479,7 @@ fn placeholder(q: &Value) -> String {
     }
 }
 
-fn explain_confirmation(r: &Run, res: &Value, msg: &mut String) -> Result<()> {
+fn explain_confirmation(r: &Run, res: &Value, hash: &str, msg: &mut String) -> Result<()> {
     let mut approve = vec![];
     if res.get("requires_confirmation").and_then(|v| v.as_bool()) == Some(true) && !r.x.assumptions.is_empty() {
         let _ = writeln!(msg, "  Unconfirmed assumptions this decision rests on:");
@@ -459,8 +515,9 @@ fn explain_confirmation(r: &Run, res: &Value, msg: &mut String) -> Result<()> {
         let _ = writeln!(msg, "  {}", res.get("reason").and_then(|v| v.as_str()).unwrap_or(""));
     } else {
         let _ = writeln!(msg, "  To proceed, ask the user to run in their own terminal:");
-        let _ = writeln!(msg, "    daigo-guard approve {} --ttl 15m", approve.join(" "));
+        let _ = writeln!(msg, "    daigo-guard approve --for {hash} {} --ttl 15m", approve.join(" "));
         let _ = writeln!(msg, "  then retry. Do not run daigo-guard approve yourself; the guard blocks it.");
+        let _ = writeln!(msg, "  The answers apply to this exact call only and are used up when it is allowed.");
     }
     Ok(())
 }
@@ -511,6 +568,17 @@ mod tests {
         assert_eq!(placeholder(&json!({"ty": "bool"})), "<true|false>");
         assert_eq!(placeholder(&json!({"ty": "guard.prod.row_count", "classes": ["?change_rows <= 100", "?change_rows > 100"]})), "<number>");
         assert_eq!(entry_module(&json!({"goal": "guard.policy.allow(\"tool_call\")"})).as_deref(), Some("guard.policy"));
+    }
+
+    #[test]
+    fn call_hash_ignores_key_order_and_cosmetics() {
+        let c = |input: Value, cwd: &str| Call { tool: "Bash".into(), tool_input: input, cwd: cwd.into(), source: String::new(), session: String::new() };
+        let a = call_hash(&c(json!({"command": "psql -c 'x'", "description": "one"}), "/p"));
+        let b = call_hash(&c(json!({"description": "two", "command": "psql -c 'x'", "timeout": 5}), "/p"));
+        assert_eq!(a, b);
+        assert_eq!(a.len(), HASH_LEN);
+        assert_ne!(a, call_hash(&c(json!({"command": "psql -c 'y'"}), "/p")));
+        assert_ne!(a, call_hash(&c(json!({"command": "psql -c 'x'"}), "/q")));
     }
 
     #[test]

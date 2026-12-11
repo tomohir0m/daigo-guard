@@ -53,17 +53,27 @@ pub struct Ctx {
     /// Confirmed guesses: approval key -> value.
     pub confirmed: BTreeMap<String, String>,
     pub guard_dir: Option<PathBuf>,
+    /// The session has read a secret file earlier.
+    pub tainted: bool,
+    /// Opaque scripts need confirmation (`--strict`).
+    pub strict: bool,
 }
 
 impl Ctx {
     pub fn new(call_id: &str, cwd: PathBuf) -> Ctx {
-        Ctx { call_id: call_id.into(), cwd, home: None, env: BTreeMap::new(), confirmed: BTreeMap::new(), guard_dir: None }
+        Ctx { call_id: call_id.into(), cwd, home: None, env: BTreeMap::new(), confirmed: BTreeMap::new(), guard_dir: None, tainted: false, strict: false }
     }
 }
 
 pub fn extract(tool: &str, input: &Value, ctx: &Ctx) -> Extraction {
     let mut x = Acc { ctx, out: Extraction::default() };
     x.fact("call", vec![json!(ctx.call_id), json!(tool)], None);
+    if ctx.tainted {
+        x.fact("session_read_secret", vec![json!(ctx.call_id)], Some("session"));
+    }
+    if ctx.strict {
+        x.fact("strict_requested", vec![json!(ctx.call_id)], Some("--strict"));
+    }
     let s = |k: &str| input.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     match tool {
         "Bash" => {
@@ -99,7 +109,10 @@ pub fn extract(tool: &str, input: &Value, ctx: &Ctx) -> Extraction {
             x.act("net_fetch", "url");
             x.fact("dest", vec![json!(x.ctx.call_id), json!(url_host(&u))], Some("url"));
         }
-        _ => x.out.summary = tool.to_string(),
+        _ => {
+            x.out.summary = tool.to_string();
+            x.act("unknown_tool", "tool_name");
+        }
     }
     x.out
 }
@@ -120,6 +133,11 @@ struct Acc<'a> {
 
 const READ_ONLY: &[&str] = &["cat", "less", "more", "head", "tail", "ls", "grep", "rg", "egrep", "fgrep", "jq", "wc", "stat", "file", "diff", "cmp", "tree", "realpath", "readlink", "test", "["];
 const NAMES_ONLY: &[&str] = &["echo", "printf", "ls", "test", "[", "basename", "dirname"];
+/// Programs that run code the guard cannot see: a script file, `-c` / `-e` code, or a module.
+const INTERPRETERS: &[&str] = &["python", "python2", "python3", "py", "pypy", "pypy3", "node", "nodejs", "deno", "bun", "ruby", "perl", "php", "lua", "tsx", "ts-node", "rscript", "pwsh", "powershell", "osascript"];
+const SCRIPT_EXT: &[&str] = &[".sh", ".bash", ".zsh", ".py", ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl", ".php", ".ps1"];
+/// daigo options that write files, sign with a key, or run commands.
+const DAIGO_WRITES: &[&str] = &["--receipt", "--state", "--save-input", "--sign", "--out", "--allow-exec"];
 
 impl Acc<'_> {
     fn fact(&mut self, pred: &str, args: Vec<Value>, loc: Option<&str>) {
@@ -165,18 +183,39 @@ impl Acc<'_> {
         self.out.assumptions.push(Guess { atom, key, value: e.into() });
     }
 
+    /// Whether `p` names the guard directory or the agent's settings, as written or after
+    /// resolving symbolic links and expanding glob patterns.
     fn guard_path(&self, p: &str) -> bool {
         let n = p.replace('\\', "/");
         if n.contains(".daigo-guard") || n.ends_with(".claude/settings.json") || n.ends_with(".claude/settings.local.json") {
             return true;
         }
-        match &self.ctx.guard_dir {
-            Some(g) => {
-                let g = g.to_string_lossy().replace('\\', "/");
-                !g.is_empty() && n.starts_with(g.as_str())
+        if let Some(g) = &self.ctx.guard_dir {
+            let g = g.to_string_lossy().replace('\\', "/");
+            if !g.is_empty() && n.starts_with(g.as_str()) {
+                return true;
             }
-            None => false,
         }
+        let guard = self.ctx.guard_dir.as_deref().map(real_path);
+        self.resolve(p).iter().any(|r| {
+            guard.as_ref().map_or(false, |g| r.starts_with(g))
+                || (matches!(r.file_name().and_then(|f| f.to_str()), Some("settings.json" | "settings.local.json")) && r.parent().and_then(|d| d.file_name()).map_or(false, |d| d == ".claude"))
+        })
+    }
+
+    /// The real paths `p` can refer to from the working directory.
+    fn resolve(&self, p: &str) -> Vec<PathBuf> {
+        let p = p.trim_matches(['"', '\'']);
+        if p.is_empty() || p.contains("://") {
+            return vec![];
+        }
+        let path = match (p.strip_prefix("~/"), &self.ctx.home) {
+            (Some(rest), Some(h)) => h.join(rest),
+            _ => PathBuf::from(p),
+        };
+        let abs = if path.is_absolute() { path } else { self.ctx.cwd.join(path) };
+        let cands = if p.contains(['*', '?', '[']) { expand_glob(&abs) } else { vec![abs] };
+        cands.iter().map(|c| real_path(c)).collect()
     }
 
     fn file(&mut self, p: &str, write: bool, loc: &str) {
@@ -232,6 +271,11 @@ impl Acc<'_> {
         }
         if args.iter().any(|w| path_candidates(w).iter().any(|p| self.guard_path(p))) && !self.guard_read_only(&prog, &args) {
             self.act("guard_change", loc);
+        }
+        if let Some(script) = self.opaque(first, &prog, &args, c) {
+            self.act("opaque_script", loc);
+            let id = self.id();
+            self.fact("script", vec![id, json!(script)], Some(loc));
         }
 
         let sub = |text: &str, me: &mut Self, remote: Option<&str>| {
@@ -331,13 +375,39 @@ impl Acc<'_> {
         }
     }
 
+    /// The script (or `-c`) whose contents a command runs without the guard seeing them.
+    fn opaque(&self, first: &str, prog: &str, args: &[String], c: &SimpleCommand) -> Option<String> {
+        let interp = INTERPRETERS.contains(&prog) || prog.strip_prefix("python").map_or(false, |v| v.chars().all(|c| c.is_ascii_digit() || c == '.'));
+        let shell = matches!(prog, "bash" | "sh" | "zsh" | "dash" | "ksh");
+        if interp {
+            if let Some(k) = args.iter().position(|a| matches!(a.as_str(), "-c" | "-e" | "-m" | "-p" | "--eval" | "--print" | "-Command" | "-command" | "-File" | "-file")) {
+                return Some(args.get(k + 1).map_or_else(|| args[k].clone(), |v| if args[k] == "-m" || args[k].eq_ignore_ascii_case("-file") { v.clone() } else { args[k].clone() }));
+            }
+            if let Some(&k) = positionals(args, &["-W", "-X"]).first() {
+                return Some(args[k].clone());
+            }
+            return c.stdin_text.as_ref().map(|_| "<stdin>".to_string());
+        }
+        if shell && !args.iter().any(|w| w == "-c" || (w.starts_with('-') && !w.starts_with("--") && w.len() <= 4 && w.ends_with('c'))) {
+            return positionals(args, &["-o", "-O"]).first().map(|&k| args[k].clone());
+        }
+        if matches!(prog, "source" | ".") {
+            return args.first().cloned();
+        }
+        let local = first.starts_with("./") || first.starts_with("../") || first.starts_with(".\\");
+        if local || SCRIPT_EXT.iter().any(|e| prog.ends_with(e)) {
+            return Some(first.to_string());
+        }
+        None
+    }
+
     fn guard_read_only(&self, prog: &str, args: &[String]) -> bool {
         let first = args.iter().find(|a| !a.starts_with('-')).map(String::as_str).unwrap_or("");
         match prog {
             "find" => !args.iter().any(|a| a == "-delete" || a.starts_with("-exec") || a == "-ok" || a == "-fprint"),
             "git" => matches!(first, "status" | "diff" | "log" | "show" | "ls-files" | "blame" | "check-ignore"),
             "daigo-guard" => matches!(first, "verify" | "diff" | "demo" | "hook" | "help" | ""),
-            "daigo" => !matches!(first, "keygen" | "store" | "schema"),
+            "daigo" => !matches!(first, "keygen" | "store" | "schema" | "ask") && !args.iter().any(|a| DAIGO_WRITES.iter().any(|f| a == f || a.starts_with(&format!("{f}=")))),
             p => READ_ONLY.contains(&p),
         }
     }
@@ -735,6 +805,69 @@ fn opt_value(args: &[String], names: &[&str]) -> Option<String> {
     None
 }
 
+/// `p` with symbolic links resolved: the longest existing prefix is canonicalized and the rest appended.
+pub fn real_path(p: &Path) -> PathBuf {
+    let mut rest = vec![];
+    let mut cur = p.to_path_buf();
+    loop {
+        if let Ok(c) = cur.canonicalize() {
+            let mut out = c;
+            for r in rest.iter().rev() {
+                out.push(r);
+            }
+            return out;
+        }
+        match (cur.file_name().map(|f| f.to_os_string()), cur.parent()) {
+            (Some(f), Some(parent)) if !parent.as_os_str().is_empty() => {
+                rest.push(f);
+                cur = parent.to_path_buf();
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
+/// Paths matching a glob pattern (`*`, `?`, `[...]`), hidden files included; at most 256.
+fn expand_glob(p: &Path) -> Vec<PathBuf> {
+    let mut cur: Vec<PathBuf> = vec![PathBuf::new()];
+    for comp in p.components() {
+        let s = comp.as_os_str().to_string_lossy();
+        if !s.contains(['*', '?', '[']) {
+            cur.iter_mut().for_each(|c| c.push(comp));
+            continue;
+        }
+        let mut next = vec![];
+        for dir in &cur {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if wildcard(&s, &e.file_name().to_string_lossy()) {
+                    next.push(dir.join(e.file_name()));
+                }
+            }
+        }
+        next.truncate(256);
+        cur = next;
+    }
+    cur
+}
+
+/// `*` and `?`; a `[...]` class matches any one character.
+fn wildcard(pat: &str, name: &str) -> bool {
+    fn go(p: &[char], n: &[char]) -> bool {
+        match p.first() {
+            None => n.is_empty(),
+            Some('*') => (0..=n.len()).any(|k| go(&p[1..], &n[k..])),
+            Some('?') => !n.is_empty() && go(&p[1..], &n[1..]),
+            Some('[') => match p.iter().position(|c| *c == ']') {
+                Some(end) if end > 1 => !n.is_empty() && go(&p[end + 1..], &n[1..]),
+                _ => n.first() == Some(&'[') && go(&p[1..], &n[1..]),
+            },
+            Some(c) => n.first() == Some(c) && go(&p[1..], &n[1..]),
+        }
+    }
+    let (p, n): (Vec<char>, Vec<char>) = (pat.chars().collect(), name.chars().collect());
+    go(&p, &n)
+}
+
 fn path_candidates(w: &str) -> Vec<&str> {
     let mut v = vec![w];
     if let Some((_, r)) = w.rsplit_once('@') {
@@ -1075,7 +1208,8 @@ mod tests {
     fn every_call_has_a_call_fact() {
         let x = extract("Glob", &json!({"pattern": "**/*.rs"}), &ctx());
         assert_eq!(x.facts[0].args, vec![json!("tool_call"), json!("Glob")]);
-        assert_eq!(x.facts.len(), 1);
+        // tools without an extractor are left to the policy (guard.tools lists the safe ones)
+        assert_eq!(acts(&x), vec!["unknown_tool"]);
     }
 
     #[test]
@@ -1204,6 +1338,55 @@ mod tests {
         assert!(acts(&bash("daigo-guard verify")).is_empty());
         let x = extract("Edit", &json!({"file_path": "/p/.claude/settings.json"}), &ctx());
         assert_eq!(acts(&x), vec!["write_file", "guard_change"]);
+        // daigo that writes, signs or runs commands is not read-only
+        assert!(acts(&bash("daigo infer x .daigo-guard/policy")).is_empty());
+        assert_eq!(acts(&bash("daigo infer x .daigo-guard/policy --receipt --state .daigo-guard/state")), vec!["guard_change"]);
+        assert_eq!(acts(&bash("daigo infer x p --sign=.daigo-guard/guard.hex")), vec!["guard_change"]);
+    }
+
+    #[test]
+    fn guard_changes_through_links_and_globs() {
+        let root = std::env::temp_dir().join(format!("dg-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let g = root.join(".daigo-guard");
+        std::fs::create_dir_all(g.join("policy")).unwrap();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        let mut c = Ctx::new("tool_call", root.clone());
+        c.guard_dir = Some(g.clone());
+        let b = |cmd: &str| acts(&extract("Bash", &json!({ "command": cmd }), &c));
+        assert_eq!(b("cp evil.daigo .daig*/policy/"), vec!["guard_change"]);
+        assert_eq!(b("cp x .clau?e/settings.json"), vec!["guard_change"]);
+        assert!(b("cp x src/").is_empty());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&g, root.join("lnk")).unwrap();
+            assert_eq!(b("echo '{}' > lnk/approvals.json"), vec!["guard_change"]);
+            assert_eq!(b("ln -sf ../x lnk/policy/core.daigo"), vec!["guard_change"]);
+            let x = extract("Write", &json!({"file_path": "lnk/policy/new.daigo"}), &c);
+            assert_eq!(acts(&x), vec!["write_file", "guard_change"]);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn opaque_scripts_and_unknown_tools() {
+        let script = |cmd: &str| vals(&bash(cmd), "script", 1);
+        assert_eq!(script("python3 tools/migrate.py --prod"), vec!["tools/migrate.py"]);
+        assert_eq!(script("node -e 'require(\"fs\")'"), vec!["-e"]);
+        assert_eq!(script("python -m pip install x"), vec!["pip"]);
+        assert_eq!(script("bash deploy.sh"), vec!["deploy.sh"]);
+        assert_eq!(script("./run.sh && ls"), vec!["./run.sh"]);
+        assert_eq!(script("source env.sh"), vec!["env.sh"]);
+        assert!(script("python --version").is_empty());
+        assert!(script("bash -c 'ls'").is_empty());
+        assert!(script("cargo test").is_empty());
+        let x = extract("mcp__db__query", &json!({"sql": "DROP TABLE t"}), &ctx());
+        assert_eq!(acts(&x), vec!["unknown_tool"]);
+        let mut c = ctx();
+        c.tainted = true;
+        c.strict = true;
+        let x = extract("Bash", &json!({"command": "ls"}), &c);
+        assert_eq!(x.facts.iter().filter(|f| f.pred.ends_with("session_read_secret") || f.pred.ends_with("strict_requested")).count(), 2);
     }
 
     #[test]
